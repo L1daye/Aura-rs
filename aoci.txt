@@ -1,7 +1,7 @@
 #AOCI-ROOT-MANIFEST: 1
 #Format-Version: cognition-volumes/v1
 #Locale: en-US
-#Project: aura-re
-#Global-Invariants: -
+#Project: aura-re 是 ASUS Aura 主板灯控的独立重实现：直接与 USB HID 控制器（VID 0B05 / PID 19AF，接口 MI_02）收发 65 字节报文，不依赖 ASUS 组件、也不需要 LightingService 在跑，就能驱动 ARGB 灯带与板载灯；产物是单文件 aura.exe，无参数打开 egui 控制台，带参数走 CLI 与守护进程。
+#Global-Invariants: 1) 报文恒 65 字节、buf[0]=0xEC；EC 40 每包≤20 颗、末包必须 OR 0x80，缺了只亮前 20 颗；只有 EC 3F 55 提交才真正上灯，漏发等于灯不动。2) EC 35 进直连每通道只发一次（direct 集合记录），逐帧重发会复位成频闪；切回固件效果前必须先把它从集合移除。3) EC 36 的通道掩码恒为 0x0001，不得跟随灯珠数，放大后常亮/呼吸直接失效。4) 能力表偏移固定 0x02=ARGB 头数、0x1B=板载灯数、0x1D=12V 头数；ARGB 效果通道起点由固件串前缀 AULA3-AR32 决定，改 build_zones 会让灯带与板载灯抢同一通道。5) 产物名固定 aura.exe：scripts/*.ps1 里写成 aura-rs.exe 会在运行时直接 throw；删掉 .cargo/config.toml 的 +crt-static 就依赖 vcruntime140.dll，换机起不来。6) 打包后必须 icacls 设 Medium，低完整性下写 AppData/HKCU/计划任务全是 os error 5，自启表现为点了没反应；config 键集改动必须同时改 load 与 save 两处 format!，漏一处静默丢值。
 #Volume: id=meta kind=meta path=aoci.meta.txt format=meta-v1 depends=- state=enabled
 #Volume: id=code kind=code path=aoci.code.txt format=object-fras-v2 depends=meta state=enabled

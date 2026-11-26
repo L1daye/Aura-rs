@@ -24,6 +24,26 @@ ASUS Aura 灯控的 Rust 重实现。直接跟主板上的 Aura HID 控制器
 语言        中文 / English
 ```
 
+## 支持的型号
+
+判据不是型号白名单，是控制器身份：**VID `0B05` + 65 字节 HID 报告 + 固件串以 `AULA3-AR32` 开头**。
+跑 `aura list` 就能看到本机有没有这个接口，`aura info` 会打印固件串和能力表。
+
+| 档位 | 型号 | 依据 |
+|---|---|---|
+| 实机验证 | PRIME B650M-K（BIOS 3842，固件 `AULA3-AR32-0309`） | 本项目开发用板：直连、固件效果、守护进程、开机自启全部实测 |
+| 上游已确认 | ProArt Z690-Creator WiFi | liquidctl 的 Aura LED 驱动文档点名 `0B05:19AF` 装在这张板子上，报文族与本项目一致 |
+| 有探针记录 | PRIME Z590-P、TUF Gaming B 系列、ROG STRIX B6xx / B8xx、ProArt X570 | linux-hardware 上 `0b05:19af` 的数千条探针（312 页），可被 OpenRGB 正常控制 |
+| 需实测 | 其它挂同一颗控制器的板子 | 分区拓扑从能力表读，但灯带长度和固件效果支持面必须现场量：`aura walk --leds 60` |
+| 不支持 | 灯控走 EC/SMBus 的型号、把灯控放在 WinUSB 上的型号、笔记本 | 不会以这颗 HID 设备出现，`aura list` 里就看不到 |
+
+同一厂商的另一颗 Aura USB 控制器 `0B05:1939` / `0B05:18F3`（X570 世代）**协议不一样**：
+它们的 `0x35` 是 `ch 00 00 00 <mode>`、`0x36` 用 `FF` 掩码，和这里的 `0x35 ch 00 00 FF` / 掩码恒 `0x0001`
+不是一回事，套用只会写进无效数据，所以没做兼容。
+
+不在表里的板子也能先试：`aura list` 里有 `0B05` 且 `out=65` 的接口，就有机会，
+接着 `aura info` 看固件串前缀、`aura walk` 量真实灯珠数，两步就知道能不能用。
+
 ## 快速开始
 
 ```powershell
