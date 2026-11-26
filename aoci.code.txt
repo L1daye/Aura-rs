@@ -1,0 +1,68 @@
+#AOCI-CODE-VOLUME: 1
+
+===/<repository>/===
+.gitattributes[FV6T]: F:强制全仓文本按 LF 检出 | R:- | A:- | S:AOCI 基线按原始字节比对，CRLF 会让整棵树判为 stale
+AGENTS.md[SZ7S]: F:AOCI 托管的 Agent 协作说明 | R:code:aoci.txt | A:- | S:由 init 生成，勿手改受管块
+REPORT.md[SA8M]: F:逆向总报告：五层架构、HID 报文族、分区与灯带长度实测、排除项 | R:code:aura-rs/src/proto.rs | A:- | S:能力表通道数不等于实际布线，灯带长度必须 walk 实测
+
+===/<repository>/aura-rs/src/===
+cli.rs[EB8L]: F:命令行入口与守护进程 | R:code:aura-rs/src/device.rs, code:aura-rs/src/config.rs | A:entry, run_daemon, valid_effect_name | S:固件效果用 fw: 前缀；帧率需 timeBeginPeriod(1)；autostart 子命令用于诊断
+config.rs[PD6S]: F:GUI/CLI/守护进程共用的 key=value 默认值 | R:code:aura-rs/src/gui.rs | A:Defaults, load, save | S:按 AURA_CONFIG→LOCALAPPDATA→exe 目录→cwd 回落；二进制提权后真正落点是 LOCALAPPDATA，写 exe 旁的旧文件不会被读到
+device.rs[DH9M]: F:控制器模型：握手、能力表推导分区、直连/效果/提交命令发射、HSV 工具 | R:code:aura-rs/src/proto.rs, code:aura-rs/src/hid.rs | A:AuraController, Zone, Rgb | S:直连模式每个通道只握手一次，逐帧重发 0x35 会频闪；固件效果的通道掩码恒为 1，跟着灯珠数放大反而让常亮/呼吸失效
+ffi.rs[AH8L]: F:手写 Win32 FFI：SetupAPI、HID、文件 IO、注册表、开机自启 | R:code:aura-rs/src/hid.rs | A:registry_string, autostart_enabled, set_autostart, autostart_detail | S:自启三级回退取第一个成功的并回报落点；低完整性二进制的写操作全部被拒(os error 5)，打包后必须 icacls /setintegritylevel Medium
+fx.rs[DH8L]: F:软件灯效引擎：23 个动画逐帧生成 RGB 缓冲，叠加全局饱和/明度/速度 | R:code:aura-rs/src/device.rs | A:Animation, Mods, names | S:双色动画必须同时给 c1/c2；速度靠缩放时间轴；names() 三元组是 id/中文/英文，供 i18n 使用
+gui.rs[AU8L]: F:egui 控制台：两页式导航、预览、调色盘、调节、主题、中英文 | R:code:aura-rs/src/fx.rs, code:aura-rs/src/device.rs | A:App, Page, Pick, Chan, tr, segmented_w | S:调色板要在 install_style 之前装载；滚动区各自 id_salt；点灯效切回主页；语言与主题必须持久化；同一 ui 里多个手写 interact 必须带不同 id，否则后一个覆盖命中区导致点不动
+hid.rs[IH8M]: F:HID 设备枚举与 65 字节报告读写 | R:code:aura-rs/src/ffi.rs | A:HidDevice, enumerate | S:SP_DEVICE_INTERFACE_DETAIL_DATA_W 的 cbSize 在 64 位是 8、32 位是 6；路径从结构体偏移 4 开始
+lib.rs[LG6T]: F:库入口：把七个模块暴露给 bin 与测试 | R:code:aura-rs/src/cli.rs, code:aura-rs/src/gui.rs | A:- | S:只做模块声明，不放逻辑
+main.rs[EG7S]: F:单 exe 双模式：无参数开界面，有参数走命令行 | R:code:aura-rs/src/gui.rs, code:aura-rs/src/cli.rs | A:main, hide_console, already_running, signal_existing, message_box | S:命名互斥体 Local\aura-rs-gui 防第二实例；第二次启动改为 SetEvent 唤醒已有窗口而不是报错；控制台归属要判 GetConsoleProcessList
+proto.rs[DN8M]: F:Aura HID 报文层：65 字节帧、命令码、能力表解析、固件效果枚举 | R:code:aura-rs/src/device.rs | A:Report, ConfigTable, Effect | S:0xEC 是报告 ID；提交是 EC 3F 55；能力表 0x02 是 ARGB 通道数、0x1B 是板载灯数、0x1D 是 RGB 接口数
+
+===/<repository>/aura-rs/.cargo/===
+config.toml[FV5T]: F:给 MSVC 目标开静态 CRT | R:code:aura-rs/Cargo.toml | A:- | S:去掉后 exe 依赖 vcruntime140.dll，换机跑不起来
+
+===/<repository>/aura-rs/===
+.gitignore[FV4T]: F:排除 target 与本地默认配置 | R:- | A:- | S:aura-rs.defaults.txt 是运行时状态，进仓会泄露本机分区选择
+Cargo.toml[FV7T]: F:定义 lib(aura_rs) 加单 bin(aura) 的结构与依赖 | R:code:aura-rs/src/lib.rs | A:- | S:bin 名必须是 aura；外部依赖只有 clap、eframe、tray-icon 三个；build-dependency 是 embed-resource
+README.md[SB7S]: F:面向使用者的说明：界面、灯效清单、命令行、共存方式 | R:code:REPORT.md | A:- | S:固件效果只列实测可用的 8 个，固件调速明确标注做不到
+build.rs[RV5T]: F:把 app.rc 编进 exe 资源段 | R:code:aura-rs/assets/app.rc | A:- | S:只在 windows 目标上编译资源，其他平台直接跳过
+d.out[ZO1T]: F:守护进程调试运行的 stdout 残留 | R:- | A:- | S:生成物，不承载语义
+daemon.out[ZO1T]: F:守护进程调试运行的 stderr 残留 | R:- | A:- | S:生成物，不承载语义
+
+===/<repository>/aura-rs/assets/===
+app.rc[FV5T]: F:Windows 资源：图标与版本信息 | R:code:aura-rs/build.rs, code:aura-rs/assets/icon.ico | A:- | S:版本号要与 Cargo.toml 同步，否则资源管理器里显示旧版本
+
+===/<repository>/aura-rs/scripts/===
+install-daemon.ps1[OR6T]: F:停用 LightingService 并注册 aura 守护进程的登录自启 | R:code:aura-rs/scripts/uninstall-daemon.ps1 | A:- | S:要管理员；不覆盖已有计划任务前先删；可逆，卸载脚本负责还原
+uninstall-daemon.ps1[OR5T]: F:删除自启任务并把灯光交回 LightingService | R:code:aura-rs/scripts/install-daemon.ps1 | A:- | S:启动服务后要等它重放 profile，否则灯光停在熄灭态
+
+===/<repository>/aura-rs/tools/===
+make_icon.py[XV5S]: F:生成 16/32/48/256 多尺寸 ICO：五段灯带，左亮右暗 | R:code:aura-rs/assets/icon.ico | A:render, png_bytes, main | S:圆角半径不能超过半个较窄边，否则 rounded-rect 判据区间反转、五段会糊成一块；自写 PNG 分块避免依赖 Pillow
+
+===/<repository>/ghproj/mbhal.rep/idata/00/===
+00000000.prp[ZO1T]: F:Ghidra 工程数据块 | R:- | A:- | S:生成物，不承载语义
+
+===/<repository>/ghproj/mbhal.rep/idata/===
+~index.dat[ZO1T]: F:Ghidra 工程索引 | R:- | A:- | S:生成物，不承载语义
+
+===/<repository>/ghproj/mbhal.rep/===
+project.prp[ZO1T]: F:Ghidra 工程元数据 | R:- | A:- | S:生成物，不承载语义
+
+===/<repository>/ghproj/mbhal.rep/user/===
+~index.dat[ZO1T]: F:Ghidra 用户索引 | R:- | A:- | S:生成物，不承载语义
+
+===/<repository>/ghproj/mbhal.rep/versioned/===
+~index.dat[ZO1T]: F:Ghidra 版本索引 | R:- | A:- | S:生成物，不承载语义
+
+===/<repository>/tools/===
+DumpDecomp.java[XA6T]: F:Ghidra 脚本：把全部函数反编译成伪 C 并落盘 | R:code:tools/DumpDecomp2.java | A:DumpDecomp | S:用 env 传输出路径；命中 4MB 上限会截断，所以后来改用不限量的 DumpDecomp2
+DumpDecomp2.java[XA6T]: F:不限量的全量反编译脚本，4571 个函数一次导出 | R:code:tools/DumpDecomp.java | A:DumpDecomp2 | S:分析 Aac3572MbHal_x86.exe 用它，否则尾部函数被截掉
+imports.py[XA5T]: F:解析 PE 导入表，按 DLL 列出函数名 | R:code:tools/peinfo.py | A:- | S:只读；用于确认 HAL 只导入 5 个 WinUSB 函数
+peinfo.py[XA6T]: F:纯 Python 的 PE 结构探测：机器类型、节表、导入导出、CLR 判定 | R:code:tools/imports.py | A:analyze | S:不依赖 pefile；CLR 目录存在即判 .NET，用来快速区分原生与托管二进制
+strs.py[XA5T]: F:ASCII 与 UTF-16LE 双模式字符串提取 | R:code:tools/peinfo.py | A:strings | S:输出带偏移，便于回查 xref
+
+===/<repository>/winusb-proxy/===
+.gitignore[FV3T]: F:排除构建产物 | R:- | A:- | S:-
+Cargo.toml[FV4T]: F:32 位 cdylib 代理的构建配置，产物名 WINUSB | R:code:winusb-proxy/src/lib.rs | A:- | S:必须 i686 目标，64 位 DLL 无法被 x86 HAL 加载
+
+===/<repository>/winusb-proxy/src/===
+lib.rs[XS5M]: F:WinUSB 转发代理：导出 5 个函数并记录报文 | R:code:winusb-proxy/Cargo.toml | A:WinUsb_WritePipe | S:实验证伪——代理被 HAL 正常加载却零调用，说明这颗控制器走 HID 不走 WinUSB；结论已进 REPORT.md，代码保留作证据

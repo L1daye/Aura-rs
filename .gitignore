@@ -1,0 +1,22 @@
+# Build output
+/aura-rs/target/
+/dist/
+/pkg/
+
+# Reverse-engineering scratch: Ghidra project state and rendered screenshots
+/ghproj/
+/out/
+
+# Third-party reference clone (OpenRGB, GPL) — not part of this project
+/openrgb/
+
+# Runtime state
+*.defaults.txt
+aura-rs.defaults.txt
+aura-autostart.log
+*.out
+*.err
+
+# OS noise
+Thumbs.db
+desktop.ini

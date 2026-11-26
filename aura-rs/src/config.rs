@@ -1,0 +1,116 @@
+//! Persisted defaults shared by the CLI, the daemon and the GUI.
+//!
+//! Stored as a tiny `key=value` file so any component can read or write it
+//! without a schema, and the daemon can hot-reload changes made by the GUI.
+
+use crate::device::Rgb;
+use std::fs;
+use std::path::PathBuf;
+
+fn candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(explicit) = std::env::var_os("AURA_CONFIG") {
+        out.push(PathBuf::from(explicit));
+    }
+    if let Some(base) = std::env::var_os("LOCALAPPDATA") {
+        let mut p = PathBuf::from(base);
+        p.push("aura-rs");
+        p.push("defaults.txt");
+        out.push(p);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            out.push(dir.join("aura-rs.defaults.txt"));
+        }
+    }
+    out.push(PathBuf::from("aura-rs.defaults.txt"));
+    out
+}
+
+#[derive(Default, Clone, Debug)]
+pub struct Defaults {
+    pub zone: Option<usize>,
+    pub leds: Option<usize>,
+    pub anim: Option<String>,
+    pub color: Option<String>,
+    pub color2: Option<String>,
+    pub saturation: Option<f32>,
+    pub brightness: Option<f32>,
+    pub speed: Option<f32>,
+    pub theme: Option<usize>,
+    pub fps: Option<u64>,
+    pub lang: Option<u8>,
+    /// "tray" or "close": the remembered answer to the close prompt.
+    pub close_action: Option<String>,
+}
+
+impl Defaults {
+    pub fn color_rgb(&self) -> Option<Rgb> {
+        self.color.as_deref().and_then(Rgb::parse)
+    }
+
+    pub fn color2_rgb(&self) -> Option<Rgb> {
+        self.color2.as_deref().and_then(Rgb::parse)
+    }
+}
+
+pub fn load() -> Defaults {
+    let mut d = Defaults::default();
+    for path in candidates() {
+        let Ok(text) = fs::read_to_string(&path) else { continue };
+        for line in text.lines() {
+            let mut it = line.splitn(2, '=');
+            let (Some(key), Some(val)) = (it.next(), it.next()) else { continue };
+            let val = val.trim();
+            match key.trim() {
+                "zone" => d.zone = val.parse().ok(),
+                "leds" => d.leds = val.parse().ok(),
+                "anim" if !val.is_empty() => d.anim = Some(val.to_string()),
+                "color" if !val.is_empty() => d.color = Some(val.to_string()),
+                "color2" if !val.is_empty() => d.color2 = Some(val.to_string()),
+                "saturation" => d.saturation = val.parse().ok(),
+                "brightness" => d.brightness = val.parse().ok(),
+                "speed" => d.speed = val.parse().ok(),
+                "theme" => d.theme = val.parse().ok(),
+                "fps" => d.fps = val.parse().ok(),
+                "lang" => d.lang = val.parse().ok(),
+                "close_action" if !val.is_empty() => d.close_action = Some(val.to_string()),
+                _ => {}
+            }
+        }
+        return d;
+    }
+    d
+}
+
+pub fn save(d: &Defaults) -> Result<PathBuf, String> {
+    let text = format!(
+        "zone={}\nleds={}\nanim={}\ncolor={}\ncolor2={}\nsaturation={}\nbrightness={}\nspeed={}\n",
+        d.zone.map(|v| v.to_string()).unwrap_or_default(),
+        d.leds.map(|v| v.to_string()).unwrap_or_default(),
+        d.anim.clone().unwrap_or_default(),
+        d.color.clone().unwrap_or_default(),
+        d.color2.clone().unwrap_or_default(),
+        d.saturation.map(|v| format!("{v:.2}")).unwrap_or_default(),
+        d.brightness.map(|v| format!("{v:.2}")).unwrap_or_default(),
+        d.speed.map(|v| format!("{v:.2}")).unwrap_or_default()
+    );
+    let text = format!(
+        "{text}theme={}\nfps={}\nlang={}\nclose_action={}\n",
+        d.theme.map(|v| v.to_string()).unwrap_or_default(),
+        d.fps.map(|v| v.to_string()).unwrap_or_default(),
+        d.lang.map(|v| v.to_string()).unwrap_or_default(),
+        d.close_action.clone().unwrap_or_default()
+    );
+    let mut last = String::from("no candidate path");
+    for path in candidates() {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        match fs::write(&path, &text) {
+            Ok(()) => return Ok(path),
+            Err(e) => last = format!("{}: {e}", path.display()),
+        }
+    }
+    Err(format!("could not write defaults ({last})"))
+}

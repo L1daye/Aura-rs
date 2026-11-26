@@ -1,0 +1,582 @@
+//! aura-rs — a from-scratch Rust reimplementation of the ASUS Aura lighting
+//! control stack for the USB Aura controller (`0B05:19AF`).
+//!
+//! It speaks the controller's HID protocol directly, so it works with the
+//! vendor service stopped and does not need any ASUS component installed.
+
+use crate::config::{load as load_defaults, save as save_defaults};
+use crate::{device, ffi, fx, hid, proto};
+
+use clap::{Parser, Subcommand};
+use device::{AuraController, Rgb, ZoneKind};
+use fx::Animation;
+use proto::Effect;
+use std::time::{Duration, Instant};
+
+#[derive(Parser)]
+#[command(name = "aura-rs", about = "ASUS Aura lighting control, reimplemented in Rust")]
+struct Cli {
+    /// Restrict to a specific product ID (hex, e.g. 19af).
+    #[arg(long, global = true)]
+    pid: Option<String>,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// List every HID device that looks like an Aura controller.
+    List,
+    /// Dump firmware, capability table and the derived zone layout.
+    Info,
+    /// Query the firmware string only.
+    Firmware,
+    /// Remember which zone and LED count to use by default.
+    Use {
+        /// Zone index from `aura-rs info`.
+        zone: Option<usize>,
+        /// LED count of the strip wired to that zone.
+        #[arg(long)]
+        leds: Option<usize>,
+    },
+    /// Choose the animation the daemon plays (persisted, hot-reloaded).
+    Anim {
+        /// Animation name; omit to show the current one.
+        name: Option<String>,
+        /// Base colour for animations that take one.
+        #[arg(long, value_parser = parse_color)]
+        color: Option<Rgb>,
+    },
+    /// Run forever, streaming the configured animation.
+    Daemon {
+        #[arg(long, default_value_t = 60)]
+        fps: u64,
+    },
+    /// Paint every LED of a zone with one colour.
+    Static {
+        #[arg(value_parser = parse_color)]
+        color: Rgb,
+        #[arg(long)]
+        zone: Option<usize>,
+        /// Override the LED count (needed for ARGB strips).
+        #[arg(long)]
+        leds: Option<usize>,
+    },
+    /// Send an explicit per-LED colour list.
+    Direct {
+        /// Comma separated colours, e.g. ff0000,00ff00,0000ff
+        #[arg(value_delimiter = ',', value_parser = parse_color)]
+        colors: Vec<Rgb>,
+        #[arg(long)]
+        zone: Option<usize>,
+    },
+    /// Ask the controller firmware to run a built-in effect.
+    Effect {
+        /// Effect name (see `aura-rs effects`).
+        name: String,
+        #[arg(long, default_value = "ffffff", value_parser = parse_color)]
+        color: Rgb,
+        #[arg(long)]
+        zone: Option<usize>,
+    },
+    /// Turn everything off.
+    Off,
+    /// Stream a software animation frame by frame.
+    Demo {
+        /// Animation name: rainbow, breathing, chase, comet, pulse, spectrum-cycle.
+        name: String,
+        #[arg(long, default_value = "ff0000", value_parser = parse_color)]
+        color: Rgb,
+        #[arg(long)]
+        zone: Option<usize>,
+        #[arg(long, default_value_t = 8)]
+        secs: u64,
+        #[arg(long)]
+        leds: Option<usize>,
+        #[arg(long, default_value_t = 60)]
+        fps: u64,
+    },
+    /// Inspect or change the per-user autostart entry.
+    Autostart {
+        /// on | off; omit to print the current state.
+        state: Option<String>,
+    },
+    /// List the effect and animation names understood by the CLI.
+    Effects,
+    /// Light one LED at a time to find out whether the channel is really
+    /// addressable and how many LEDs it carries.
+    Walk {
+        #[arg(long)]
+        zone: Option<usize>,
+        #[arg(long, default_value_t = 30)]
+        leds: usize,
+        #[arg(long, default_value_t = 400)]
+        hold: u64,
+    },
+    /// Blink one zone repeatedly so you can see which physical LEDs it drives.
+    Blink {
+        #[arg(long)]
+        zone: Option<usize>,
+        #[arg(long)]
+        leds: Option<usize>,
+        #[arg(long, default_value_t = 5)]
+        times: u32,
+        #[arg(long, default_value = "ffffff", value_parser = parse_color)]
+        color: Rgb,
+    },
+}
+
+fn parse_color(s: &str) -> Result<Rgb, String> {
+    Rgb::parse(s).ok_or_else(|| format!("invalid colour '{s}' (expected RRGGBB)"))
+}
+
+// ---------------------------------------------------------------------------
+
+/// Software animation name, or `fw:<name>` for a controller-side effect.
+fn valid_effect_name(name: &str) -> bool {
+    match name.strip_prefix("fw:") {
+        Some(rest) => Effect::from_name(rest).is_some(),
+        None => Animation::parse(name, Rgb::new(255, 255, 255)).is_some(),
+    }
+}
+
+fn find_controller(pid: Option<&str>) -> Result<AuraController, String> {
+    let wanted: Option<u16> = match pid {
+        Some(p) => Some(
+            u16::from_str_radix(p.trim_start_matches("0x"), 16).map_err(|e| e.to_string())?,
+        ),
+        None => None,
+    };
+    let mut candidates: Vec<_> = hid::enumerate()
+        .into_iter()
+        .filter(|d| d.vendor_id == 0x0B05)
+        .filter(|d| wanted.map_or(true, |w| d.product_id == w))
+        .collect();
+
+    if candidates.is_empty() {
+        return Err("no ASUS Aura HID interface found (vendor 0B05)".into());
+    }
+    // The LED interface is the one that carries 65-byte reports.
+    candidates.sort_by_key(|d| (d.output_report_len != 65) as u8);
+    let dev = candidates.remove(0);
+    AuraController::open(dev)
+}
+
+/// Resolve the zone: explicit flag → saved default → first addressable → 0.
+fn resolve_zone(ctl: &AuraController, flag: Option<usize>) -> Result<usize, String> {
+    let idx = flag
+        .or_else(|| load_defaults().zone)
+        .or_else(|| ctl.zones.iter().position(|z| z.kind == ZoneKind::Addressable))
+        .unwrap_or(0);
+    if idx >= ctl.zones.len() {
+        return Err(format!("zone {idx} does not exist (see `aura-rs info`)"));
+    }
+    Ok(idx)
+}
+
+fn resolve_leds(ctl: &AuraController, zone: usize, flag: Option<usize>) -> usize {
+    let z = &ctl.zones[zone];
+    match z.kind {
+        // A board zone has a fixed, firmware-declared LED count: pushing more
+        // than that shifts the offsets the controller expects.
+        ZoneKind::Fixed => flag.unwrap_or(z.leds as usize).min(z.leds as usize),
+        ZoneKind::Addressable => flag
+            .or_else(|| load_defaults().leds)
+            .unwrap_or(30),
+    }
+}
+
+pub fn entry() -> i32 {
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<(), String> {
+    let pid = cli.pid.clone();
+
+    match cli.cmd {
+        Cmd::List => {
+            for d in hid::enumerate() {
+                if d.vendor_id != 0x0B05 {
+                    continue;
+                }
+                if let Some(w) = pid.as_deref() {
+                    let w = u16::from_str_radix(w.trim_start_matches("0x"), 16)
+                        .map_err(|e| e.to_string())?;
+                    if d.product_id != w {
+                        continue;
+                    }
+                }
+                println!(
+                    "{:04X}:{:04X}  usage={:04X}:{:04X}  out={:>2} in={:>2}  {}{}",
+                    d.vendor_id,
+                    d.product_id,
+                    d.usage_page,
+                    d.usage,
+                    d.output_report_len,
+                    d.input_report_len,
+                    d.product,
+                    if d.serial.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" [{}]", d.serial)
+                    }
+                );
+                println!("      {}", d.path);
+            }
+            return Ok(());
+        }
+        Cmd::Autostart { state } => {
+            match state.as_deref() {
+                None => println!(
+                    "autostart = {}",
+                    if crate::ffi::autostart_enabled() { "on" } else { "off" }
+                ),
+                Some("on") | Some("enable") => {
+                    let ok = crate::ffi::set_autostart(true);
+                    println!("set on -> {ok}");
+                    if let Ok(g) = ffi::AUTOSTART_ERROR.lock() { if let Some(m) = g.as_deref() { println!("reason: {m}"); } }
+                    println!("readback = {}", crate::ffi::autostart_enabled());
+                }
+                Some("off") | Some("disable") => {
+                    let ok = crate::ffi::set_autostart(false);
+                    println!("set off -> {ok}");
+                    if let Ok(g) = ffi::AUTOSTART_ERROR.lock() { if let Some(m) = g.as_deref() { println!("reason: {m}"); } }
+                    println!("readback = {}", crate::ffi::autostart_enabled());
+                }
+                Some(other) => return Err(format!("unknown state '{other}' (on|off)")),
+            }
+            return Ok(());
+        }
+        Cmd::Effects => {
+            println!("firmware effects (sent via 0x35/0x36):");
+            for (name, e) in Effect::all() {
+                println!("  {:<28} 0x{:02X}", name, *e as u8);
+            }
+            println!("\nsoftware animations (streamed via 0x40):");
+            for (id, label, _) in Animation::names() {
+                println!("  {:<18} {}", id, label);
+            }
+            println!("\nset one with `aura anim <name>`, or a firmware effect with `aura anim fw:<name>`");
+            return Ok(());
+        }
+        Cmd::Use { zone, leds } => {
+            let mut d = load_defaults();
+            if zone.is_none() && leds.is_none() {
+                println!(
+                    "zone={} leds={}",
+                    d.zone.map(|v| v.to_string()).unwrap_or_else(|| "auto".into()),
+                    d.leds.map(|v| v.to_string()).unwrap_or_else(|| "auto".into())
+                );
+                return Ok(());
+            }
+            if zone.is_some() {
+                d.zone = zone;
+            }
+            if leds.is_some() {
+                d.leds = leds;
+            }
+            return save_defaults(&d).map(|p| println!("defaults saved to {}", p.display()));
+        }
+        Cmd::Anim { name, color } => {
+            let mut d = load_defaults();
+            if name.is_none() && color.is_none() {
+                println!(
+                    "anim={} color={}",
+                    d.anim.unwrap_or_else(|| "none".into()),
+                    d.color.unwrap_or_else(|| "none".into())
+                );
+                return Ok(());
+            }
+            if let Some(n) = name {
+                if !valid_effect_name(&n) {
+                    return Err(format!("unknown effect '{n}' (try `aura effects`)"));
+                }
+                d.anim = Some(n);
+            }
+            if let Some(c) = color {
+                d.color = Some(format!("{:02x}{:02x}{:02x}", c.r, c.g, c.b));
+            }
+            return save_defaults(&d).map(|p| println!("defaults saved to {}", p.display()));
+        }
+        Cmd::Daemon { fps } => return run_daemon(fps),
+        _ => {}
+    }
+
+    let mut ctl = find_controller(pid.as_deref())?;
+
+    match cli.cmd {
+        Cmd::List | Cmd::Effects | Cmd::Use { .. } | Cmd::Anim { .. } | Cmd::Daemon { .. }
+        | Cmd::Autostart { .. } => unreachable!(),
+        Cmd::Firmware => {
+            println!("firmware: {}", ctl.firmware);
+        }
+        Cmd::Info => {
+            let defaults = load_defaults();
+            println!(
+                "controller  : {:04X}:{:04X}",
+                ctl.device().vendor_id,
+                ctl.device().product_id
+            );
+            println!("product     : {}", ctl.device().product);
+            println!("path        : {}", ctl.device().path);
+            println!(
+                "report size : out={} in={}",
+                ctl.device().output_report_len,
+                ctl.device().input_report_len
+            );
+            println!(
+                "firmware    : {}",
+                if ctl.firmware.is_empty() {
+                    "<no reply>"
+                } else {
+                    &ctl.firmware
+                }
+            );
+            println!("capabilities:");
+            println!(
+                "  mainboard LEDs   : {}\n  RGB headers      : {}\n  ARGB headers     : {}",
+                ctl.config.mainboard_leds(),
+                ctl.config.rgb_headers(),
+                ctl.config.argb_headers()
+            );
+            println!("config table (60 bytes):");
+            print!("{}", ctl.config.dump());
+            println!(
+                "zones:                          (default zone: {})",
+                defaults
+                    .zone
+                    .map(|z| z.to_string())
+                    .unwrap_or_else(|| "auto".into())
+            );
+            for z in &ctl.zones {
+                let mark = if Some(z.index) == defaults.zone { "*" } else { " " };
+                println!(
+                    "{mark} [{}] {:<46} kind={:?} effect_ch={} direct_ch={:#04X} leds={}",
+                    z.index, z.name, z.kind, z.effect_channel, z.direct_channel, z.leds
+                );
+            }
+            if let Some(n) = defaults.leds {
+                println!("default strip length: {n} LEDs");
+            }
+        }
+        Cmd::Static { color, zone, leds } => {
+            let zi = resolve_zone(&ctl, zone)?;
+            let z = ctl.zones[zi].clone();
+            let n = resolve_leds(&ctl, zi, leds);
+            ctl.send_direct(&z, &vec![color; n])
+                .map_err(|e| e.to_string())?;
+            ctl.commit().map_err(|e| e.to_string())?;
+            println!(
+                "zone {zi}: {n} LEDs -> #{:02X}{:02X}{:02X}",
+                color.r, color.g, color.b
+            );
+        }
+        Cmd::Direct { colors, zone } => {
+            let zi = resolve_zone(&ctl, zone)?;
+            let z = ctl.zones[zi].clone();
+            ctl.send_direct(&z, &colors).map_err(|e| e.to_string())?;
+            ctl.commit().map_err(|e| e.to_string())?;
+            println!("zone {zi}: pushed {} LEDs", colors.len());
+        }
+        Cmd::Effect { name, color, zone } => {
+            let zi = resolve_zone(&ctl, zone)?;
+            let z = ctl.zones[zi].clone();
+            let e = Effect::from_name(&name).ok_or_else(|| format!("unknown effect '{name}'"))?;
+            let n = resolve_leds(&ctl, zi, None);
+            ctl.send_effect(&z, e, color, n).map_err(|e| e.to_string())?;
+            println!("zone {zi}: firmware effect '{name}' (0x{:02X})", e as u8);
+        }
+        Cmd::Off => {
+            let zones = ctl.zones.clone();
+            for z in &zones {
+                let n = resolve_leds(&ctl, z.index, None);
+                ctl.send_direct(z, &vec![Rgb::new(0, 0, 0); n])
+                    .map_err(|e| e.to_string())?;
+            }
+            ctl.commit().map_err(|e| e.to_string())?;
+            println!("all zones off");
+        }
+        Cmd::Walk { zone, leds, hold } => {
+            let zi = resolve_zone(&ctl, zone)?;
+            let z = ctl.zones[zi].clone();
+            let mut buffer = vec![Rgb::new(0, 0, 0); leds];
+            println!("walking {leds} LEDs on zone {zi} — 只有一颗应该亮");
+            for i in 0..leds {
+                for c in buffer.iter_mut() {
+                    *c = Rgb::new(0, 0, 0);
+                }
+                buffer[i] = Rgb::new(255, 255, 255);
+                ctl.send_direct(&z, &buffer).map_err(|e| e.to_string())?;
+                println!("  LED {i}");
+                std::thread::sleep(Duration::from_millis(hold));
+            }
+            ctl.send_direct(&z, &vec![Rgb::new(0, 0, 0); leds])
+                .map_err(|e| e.to_string())?;
+        }
+        Cmd::Blink { zone, leds, times, color } => {
+            let zi = resolve_zone(&ctl, zone)?;
+            let z = ctl.zones[zi].clone();
+            let n = resolve_leds(&ctl, zi, leds);
+            let dark = vec![Rgb::new(0, 0, 0); n];
+            let lit = vec![color; n];
+            println!("blinking zone {zi} ({n} LEDs) {times}x — watch the case");
+            for i in 0..times {
+                ctl.send_direct(&z, &lit).map_err(|e| e.to_string())?;
+                std::thread::sleep(Duration::from_millis(700));
+                ctl.send_direct(&z, &dark).map_err(|e| e.to_string())?;
+                std::thread::sleep(Duration::from_millis(500));
+                println!("  blink {}/{}", i + 1, times);
+            }
+        }
+        Cmd::Demo { name, color, zone, secs, leds, fps } => {
+            let zi = resolve_zone(&ctl, zone)?;
+            let z = ctl.zones[zi].clone();
+            let anim = Animation::parse(&name, color)
+                .ok_or_else(|| format!("unknown animation '{name}' (try `aura-rs effects`)"))?;
+            let n = resolve_leds(&ctl, zi, leds);
+            unsafe { ffi::timeBeginPeriod(1) };
+            let frame_time = Duration::from_micros(1_000_000 / fps.max(1));
+            let start = Instant::now();
+            let deadline = Duration::from_secs(secs);
+            let mut next_frame = Instant::now();
+            println!("animating '{name}' on zone {zi} for {secs}s over {n} LEDs");
+            while start.elapsed() < deadline {
+                let t = start.elapsed().as_secs_f32();
+                let frame = anim.frame(t, n);
+                ctl.send_direct(&z, &frame).map_err(|e| e.to_string())?;
+                next_frame += frame_time;
+                let now = Instant::now();
+                if next_frame > now {
+                    std::thread::sleep(next_frame - now);
+                } else {
+                    next_frame = now;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+
+
+
+// ---------------------------------------------------------------------------
+// Daemon: own the controller forever, survive sleep/resume and device resets
+// ---------------------------------------------------------------------------
+
+fn run_daemon(fps: u64) -> Result<(), String> {
+    println!("aura-rs daemon starting (fps={fps}), Ctrl+C to stop");
+    unsafe { ffi::timeBeginPeriod(1) };
+    let frame_time = Duration::from_micros(1_000_000 / fps.max(1));
+    let start = Instant::now();
+    let mut next_frame = Instant::now();
+
+    let mut ctl: Option<AuraController> = None;
+    let mut zone_idx = 2usize;
+    let mut leds = 8usize;
+    let mut anim_name = String::new();
+    let mut anim = Animation::Off;
+    let mut fw_effect: Option<Effect> = None;
+    let mut fw_applied = false;
+    let mut color = Rgb::new(255, 255, 255);
+    let mut reload_at = Instant::now();
+
+    loop {
+        // Pick up configuration changes without a restart.
+        if reload_at.elapsed() >= Duration::from_secs(2) {
+            reload_at = Instant::now();
+            let d = load_defaults();
+            if let Some(z) = d.zone {
+                zone_idx = z;
+            }
+            if let Some(l) = d.leds {
+                leds = l.max(1);
+            }
+            if let Some(c) = d.color.as_deref().and_then(Rgb::parse) {
+                color = c;
+            }
+            let wanted = d.anim.unwrap_or_else(|| "off".into());
+            if wanted != anim_name {
+                anim_name = wanted.clone();
+                fw_applied = false;
+                if let Some(rest) = anim_name.strip_prefix("fw:") {
+                    fw_effect = Effect::from_name(rest);
+                    anim = Animation::Off;
+                } else {
+                    fw_effect = None;
+                    anim = Animation::parse(&anim_name, color).unwrap_or(Animation::Off);
+                }
+                println!("effect -> {anim_name}");
+            } else if fw_effect.is_none() {
+                // Colour may have changed for the same animation.
+                anim = Animation::parse(&anim_name, color).unwrap_or(Animation::Off);
+            }
+        }
+
+        if ctl.is_none() {
+            match find_controller(None) {
+                Ok(c) => {
+                    println!("controller connected ({} zones)", c.zones.len());
+                    ctl = Some(c);
+                }
+                Err(e) => {
+                    eprintln!("waiting for controller: {e}");
+                    fw_applied = false;
+                    std::thread::sleep(Duration::from_secs(2));
+                    continue;
+                }
+            }
+        }
+
+        let Some(zone) = ctl.as_ref().and_then(|c| c.zones.get(zone_idx).cloned()) else {
+            ctl = None;
+            continue;
+        };
+
+        if let Some(effect) = fw_effect {
+            if !fw_applied {
+                let ctl_ref = ctl.as_ref().expect("controller present");
+                if let Some(z) = ctl_ref.zones.get(zone_idx).cloned() {
+                    let _ = ctl_ref.send_effect(&z, effect, color, leds);
+                    println!("firmware effect applied on zone {zone_idx}");
+                }
+                fw_applied = true;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            continue;
+        }
+
+        let frame = anim.frame(start.elapsed().as_secs_f32(), leds);
+        let result = ctl
+            .as_ref()
+            .expect("controller present")
+            .send_direct(&zone, &frame);
+
+        if let Err(e) = result {
+            // Sleep/resume or the vendor service reclaiming the device lands here.
+            eprintln!("write failed ({e}); reconnecting");
+            ctl = None;
+            std::thread::sleep(Duration::from_millis(500));
+            continue;
+        }
+
+        next_frame += frame_time;
+        let now = Instant::now();
+        if next_frame > now {
+            std::thread::sleep(next_frame - now);
+        } else {
+            next_frame = now;
+        }
+    }
+}
+
+
+
+

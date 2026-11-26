@@ -1,0 +1,1838 @@
+//! aura-gui — the control surface for the ASUS Aura HID controller.
+//!
+//! Design direction: a bench instrument for one ARGB channel. Neutral ink
+//! surfaces, a single amber accent used only for the selection, and the only
+//! saturated things on screen are the LEDs and the colour canvas.
+
+use crate::config;
+use crate::device::{AuraController, Rgb};
+use crate::fx::{self, Animation};
+use crate::proto::Effect;
+use eframe::egui;
+use egui::{
+    Align, Color32, CornerRadius, FontFamily, FontId, Margin, Rect, RichText, Sense, Stroke,
+    TextStyle, Vec2,
+};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+// --- palettes ---------------------------------------------------------------
+//
+// Four surfaces tinted after Monet's palettes. Only the surfaces and the
+// accent move: the three text roles stay put so contrast never depends on the
+// theme. Accents are picked to stay above 4.5:1 on their own deep surface.
+
+static LANG: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Set by the tray menu, consumed on the next frame.
+static SHOW_REQUEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static QUIT_REQUEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A 32 px amber LED on the ink surface, drawn once for the notification area.
+/// The mark: a case fan with a lit ARGB ring. The ring carries the colour
+/// sweep (amber -> magenta -> blue), the hub is the lit centre, and the ring
+/// thickens below 40 px or it disappears once downsampled.
+fn fan_rgba(size: u32) -> Vec<u8> {
+    const SS: u32 = 4;
+    let ink = [0x0bu8, 0x0d, 0x14];
+    let amber = [0xf0u8, 0xb4, 0x62];
+    let blade = [0x24u8, 0x2a, 0x36];
+    let magenta = [0xc9u8, 0x6b, 0xa8];
+    let blue = [0x5eu8, 0xa8, 0xff];
+
+    let hue_at = |deg: f32| -> [u8; 3] {
+        let (a, p, q) = if deg < 120.0 {
+            (deg / 120.0, amber, magenta)
+        } else if deg < 240.0 {
+            ((deg - 120.0) / 120.0, magenta, blue)
+        } else {
+            ((deg - 240.0) / 120.0, blue, amber)
+        };
+        [
+            (p[0] as f32 + (q[0] as f32 - p[0] as f32) * a) as u8,
+            (p[1] as f32 + (q[1] as f32 - p[1] as f32) * a) as u8,
+            (p[2] as f32 + (q[2] as f32 - p[2] as f32) * a) as u8,
+        ]
+    };
+
+    let f = size as f32;
+    let c = f / 2.0;
+    let (outer, inner) = if size <= 40 {
+        (f * 0.365, f * 0.195)
+    } else {
+        (f * 0.335, f * 0.255)
+    };
+    let hub = f * 0.075;
+    let bg_r = f * 0.22;
+
+    let mut rgba = vec![0u8; (size * size * 4) as usize];
+    for py in 0..size {
+        for px in 0..size {
+            let mut acc = [0f32; 4];
+            for sy in 0..SS {
+                for sx in 0..SS {
+                    let x = px as f32 + (sx as f32 + 0.5) / SS as f32;
+                    let y = py as f32 + (sy as f32 + 0.5) / SS as f32;
+                    let r = bg_r.min(f / 2.0);
+                    let cx = x.clamp(r, f - r);
+                    let cy = y.clamp(r, f - r);
+                    if (x - cx) * (x - cx) + (y - cy) * (y - cy) > r * r {
+                        continue;
+                    }
+                    let d = ((x - c) * (x - c) + (y - c) * (y - c)).sqrt();
+                    let ang = (y - c).atan2(x - c).to_degrees().rem_euclid(360.0);
+                    let col = if d >= inner && d <= outer {
+                        hue_at(ang)
+                    } else if d <= hub {
+                        amber
+                    } else if d > hub && d < inner * 0.985 && ang % 120.0 < 66.0 {
+                        blade
+                    } else {
+                        ink
+                    };
+                    acc[0] += col[0] as f32;
+                    acc[1] += col[1] as f32;
+                    acc[2] += col[2] as f32;
+                    acc[3] += 255.0;
+                }
+            }
+            let m = (SS * SS) as f32;
+            let i = ((py * size + px) * 4) as usize;
+            let a = acc[3] / m;
+            if a > 0.0 {
+                let cov = a / 255.0;
+                rgba[i] = (acc[0] / m / cov).clamp(0.0, 255.0) as u8;
+                rgba[i + 1] = (acc[1] / m / cov).clamp(0.0, 255.0) as u8;
+                rgba[i + 2] = (acc[2] / m / cov).clamp(0.0, 255.0) as u8;
+                rgba[i + 3] = a.clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    rgba
+}
+
+/// Window/taskbar icon. eframe falls back to its own mark without this.
+fn app_icon() -> egui::IconData {
+    const SIZE: u32 = 64;
+    egui::IconData {
+        rgba: fan_rgba(SIZE),
+        width: SIZE,
+        height: SIZE,
+    }
+}
+
+fn tray_icon_rgba(size: u32) -> Vec<u8> {
+    fan_rgba(size)
+}
+
+/// Second launch signals this event instead of starting a rival instance; a
+/// hidden window comes back without needing the tray menu.
+fn spawn_show_listener(ctx: egui::Context) {
+    std::thread::spawn(move || {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateEventW(
+                sa: *mut core::ffi::c_void,
+                manual: i32,
+                initial: i32,
+                name: *const u16,
+            ) -> *mut core::ffi::c_void;
+            fn WaitForSingleObject(h: *mut core::ffi::c_void, ms: u32) -> u32;
+        }
+        let name: Vec<u16> = "Local\\aura-rs-show\0".encode_utf16().collect();
+        let ev = unsafe { CreateEventW(std::ptr::null_mut(), 0, 0, name.as_ptr()) };
+        if ev.is_null() {
+            return;
+        }
+        loop {
+            unsafe { WaitForSingleObject(ev, 0xFFFF_FFFF) };
+            SHOW_REQUEST.store(true, std::sync::atomic::Ordering::Relaxed);
+            ctx.request_repaint();
+        }
+    });
+}
+
+struct Tray {
+    _icon: tray_icon::TrayIcon,
+}
+
+fn build_tray(ctx: &egui::Context) -> Option<Tray> {
+    use tray_icon::menu::{Menu, MenuEvent, MenuItem};
+    use tray_icon::{Icon, TrayIconBuilder};
+
+    let menu = Menu::new();
+    let show = MenuItem::new("显示窗口 / Show", true, None);
+    let quit = MenuItem::new("退出 / Quit", true, None);
+    menu.append(&show).ok()?;
+    menu.append(&quit).ok()?;
+
+    let rgba = tray_icon_rgba(32);
+    let icon = Icon::from_rgba(rgba, 32, 32).ok()?;
+
+    let tray = TrayIconBuilder::new()
+        .with_menu(Box::new(menu))
+        .with_tooltip("aura-rs")
+        .with_icon(icon)
+        .build()
+        .ok()?;
+
+    let show_id = show.id().clone();
+    let quit_id = quit.id().clone();
+    let ctx = ctx.clone();
+    MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |e: MenuEvent| {
+        if e.id == show_id {
+            SHOW_REQUEST.store(true, std::sync::atomic::Ordering::Relaxed);
+        } else if e.id == quit_id {
+            QUIT_REQUEST.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        ctx.request_repaint();
+    })));
+
+    Some(Tray { _icon: tray })
+}
+
+/// 0 = 中文, 1 = English.
+fn lang() -> u8 {
+    LANG.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn tr(zh: &'static str, en: &'static str) -> &'static str {
+    if lang() == 1 {
+        en
+    } else {
+        zh
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Palette {
+    name: &'static str,
+    rail: Color32,
+    bg: Color32,
+    card: Color32,
+    raised: Color32,
+    accent: Color32,
+}
+
+const PALETTES: [Palette; 4] = [
+    // Water Lilies: cool blues and lilac, the calm pond at dusk.
+    Palette {
+        name: "睡莲",
+        rail: Color32::from_rgb(0x07, 0x09, 0x0e),
+        bg: Color32::from_rgb(0x0a, 0x0d, 0x13),
+        card: Color32::from_rgb(0x10, 0x14, 0x1c),
+        raised: Color32::from_rgb(0x19, 0x1e, 0x28),
+        accent: Color32::from_rgb(0x9d, 0xb8, 0xd8),
+    },
+    // Impression Sunrise: warm orange over cool grey water.
+    Palette {
+        name: "日出",
+        rail: Color32::from_rgb(0x0c, 0x0a, 0x0a),
+        bg: Color32::from_rgb(0x12, 0x0f, 0x0e),
+        card: Color32::from_rgb(0x1a, 0x16, 0x14),
+        raised: Color32::from_rgb(0x24, 0x1e, 0x1b),
+        accent: Color32::from_rgb(0xe8, 0x8b, 0x52),
+    },
+    // Wheat Field: gold and olive.
+    Palette {
+        name: "麦田",
+        rail: Color32::from_rgb(0x0a, 0x0b, 0x08),
+        bg: Color32::from_rgb(0x0f, 0x11, 0x0c),
+        card: Color32::from_rgb(0x16, 0x19, 0x12),
+        raised: Color32::from_rgb(0x1f, 0x23, 0x19),
+        accent: Color32::from_rgb(0xd6, 0xbb, 0x63),
+    },
+    // Morning mist over the Seine: sage and pale green.
+    Palette {
+        name: "晨雾",
+        rail: Color32::from_rgb(0x08, 0x0b, 0x0a),
+        bg: Color32::from_rgb(0x0c, 0x10, 0x0f),
+        card: Color32::from_rgb(0x12, 0x17, 0x16),
+        raised: Color32::from_rgb(0x1b, 0x21, 0x1f),
+        accent: Color32::from_rgb(0x86, 0xb8, 0xa4),
+    },
+];
+
+fn theme() -> Palette {
+    let idx = THEME.load(std::sync::atomic::Ordering::Relaxed);
+    PALETTES[idx.min(PALETTES.len() - 1)]
+}
+
+fn bg() -> Color32 {
+    theme().bg
+}
+fn card() -> Color32 {
+    theme().card
+}
+fn raised() -> Color32 {
+    theme().raised
+}
+fn rail_bg() -> Color32 {
+    theme().rail
+}
+fn accent() -> Color32 {
+    theme().accent
+}
+
+static THEME: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+const TEXT: Color32 = Color32::from_rgb(0xee, 0xf0, 0xf5);
+const TEXT2: Color32 = Color32::from_rgb(0xa3, 0xa9, 0xb8);
+const MUTED: Color32 = Color32::from_rgb(0x7a, 0x82, 0x96);
+
+const RAIL_W: f32 = 240.0;
+const PAD: f32 = 24.0;
+const FPS: u64 = 60;
+
+fn hairline() -> Color32 {
+    Color32::from_rgba_unmultiplied(238, 240, 245, 22)
+}
+
+/// Firmware effect names in the vendor UI's words.
+fn fw_label(id: &str) -> (&'static str, &'static str) {
+    match id {
+        "off" => ("熄灭", "Off"),
+        "static" => ("常亮", "Solid"),
+        "breathing" => ("呼吸", "Breathing"),
+        "spectrum-cycle" => ("色轮", "Spectrum cycle"),
+        "rainbow" => ("彩虹", "Rainbow"),
+        "rainbow-breathing" => ("彩息", "Rainbow breathing"),
+        "wave" => ("波浪", "Wave"),
+        "random-flicker" => ("随机闪", "Random flicker"),
+        _ => ("效果", "Effect"),
+    }
+}
+
+fn anim_uses_color(id: &str) -> bool {
+    matches!(
+        id,
+        "static"
+            | "breathing"
+            | "pulse"
+            | "heartbeat"
+            | "breathe-gradient"
+            | "candle"
+            | "chase"
+            | "bounce"
+            | "radar"
+            | "meter"
+            | "wave"
+            | "aurora"
+            | "sparkle"
+    )
+}
+
+fn fw_uses_color(id: &str) -> bool {
+    matches!(
+        id,
+        "static" | "breathing" | "flashing" | "red-pulse" | "wave-propagation"
+    )
+}
+
+const SWATCHES: [[u8; 3]; 8] = [
+    [255, 255, 255],
+    [0x4c, 0xc3, 0x8a],
+    [0x5e, 0xa8, 0xff],
+    [0x9b, 0x8c, 0xff],
+    [0xff, 0x6b, 0x6b],
+    [0xf0, 0xb4, 0x62],
+    [0x2b, 0x30, 0x3c],
+    [0x00, 0x00, 0x00],
+];
+
+enum Link {
+    /// The GUI owns the controller and streams frames itself.
+    Direct { ctl: AuraController, direct_ch: u8 },
+    /// Something else holds the device; the GUI only updates the shared config.
+    ConfigOnly(String),
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Chan {
+    Rgb,
+    Hsv,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Page {
+    Main,
+    Settings,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Pick {
+    Anim(usize),
+    Fw(usize),
+}
+
+struct App {
+    pick: Pick,
+    chan: Chan,
+    color: Rgb,
+    color2: Rgb,
+    editing_alt: bool,
+    hue: f32,
+    sat: f32,
+    val: f32,
+    hex_buf: String,
+    leds: usize,
+    zone_idx: usize,
+    start: Instant,
+    last_send: Instant,
+    fw_sent: Option<usize>,
+    scrolled: bool,
+    /// Global modifiers applied on top of every animation.
+    sat_scale: f32,
+    bright: f32,
+    speed: f32,
+    fps: u64,
+    page: Page,
+    autostart: bool,
+    autostart_failed: bool,
+    tray: Option<Tray>,
+    close_prompt: bool,
+    allow_close: bool,
+    /// "tray" / "close" when the user asked not to be prompted again.
+    remembered_close: Option<String>,
+    remember_close: bool,
+    board: String,
+    theme_idx: usize,
+    link: Link,
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        install_fonts(&cc.egui_ctx);
+
+        // The palette has to be resolved before the style is installed, or the
+        // first frame paints with the default theme.
+        let d = config::load();
+        LANG.store(d.lang.unwrap_or(0).min(1), std::sync::atomic::Ordering::Relaxed);
+        spawn_show_listener(cc.egui_ctx.clone());
+        let theme_idx = d.theme.unwrap_or(0).min(PALETTES.len() - 1);
+        THEME.store(theme_idx, std::sync::atomic::Ordering::Relaxed);
+        install_style(&cc.egui_ctx);
+        let mut initial = Pick::Anim(7);
+        if let Some(name) = d.anim.as_deref() {
+            if let Some(rest) = name.strip_prefix("fw:") {
+                if let Some(i) = Effect::all().iter().position(|(n, _)| *n == rest) {
+                    initial = Pick::Fw(i);
+                }
+            } else if let Some(i) = Animation::names().iter().position(|(n, _, _)| *n == name) {
+                initial = Pick::Anim(i);
+            }
+        }
+        let color = d.color_rgb().unwrap_or(Rgb::new(255, 176, 98));
+        let (h, s, v) = color.to_hsv();
+        let color2 = d.color2_rgb().unwrap_or_else(|| {
+            let (h2, s2, v2) = color.to_hsv();
+            Rgb::from_hsv(h2 + 180.0, s2.max(0.55), v2.max(0.55))
+        });
+
+        let link = match open_controller(d.zone.unwrap_or(2)) {
+            Ok((ctl, _, direct_ch)) => Link::Direct { ctl, direct_ch },
+            Err(e) => Link::ConfigOnly(e),
+        };
+
+        App {
+            pick: initial,
+            chan: Chan::Rgb,
+            color,
+            color2,
+            editing_alt: false,
+            hue: h,
+            sat: s,
+            val: v,
+            hex_buf: format!("{:02X}{:02X}{:02X}", color.r, color.g, color.b),
+            leds: d.leds.unwrap_or(8).max(1),
+            zone_idx: d.zone.unwrap_or(2),
+            start: Instant::now(),
+            last_send: Instant::now() - Duration::from_secs(1),
+            fw_sent: None,
+            scrolled: false,
+            sat_scale: d.saturation.unwrap_or(1.0),
+            bright: d.brightness.unwrap_or(1.0),
+            speed: d.speed.unwrap_or(1.0),
+            fps: d.fps.unwrap_or(60).clamp(30, 240),
+            page: if std::env::var_os("AURA_OPEN_SETTINGS").is_some() {
+                Page::Settings
+            } else {
+                Page::Main
+            },
+            autostart: crate::ffi::autostart_enabled(),
+            autostart_failed: false,
+            tray: build_tray(&cc.egui_ctx),
+            close_prompt: false,
+            allow_close: false,
+            remembered_close: d.close_action.clone(),
+            remember_close: false,
+            theme_idx,
+            board: crate::ffi::registry_string(
+                "HARDWARE\\DESCRIPTION\\System\\BIOS",
+                "BaseBoardProduct",
+            )
+            .unwrap_or_default(),
+            link,
+        }
+    }
+
+    fn anim(&self) -> Animation {
+        match self.pick {
+            Pick::Anim(i) => {
+                Animation::parse2(Animation::names()[i].0, self.color, self.color2)
+                    .unwrap_or(Animation::Off)
+            }
+            // Firmware effects run on the controller; the preview shows a close
+            // local match so the strip and the window do not disagree wildly.
+            Pick::Fw(i) => match Effect::all()[i].0 {
+                "off" => Animation::Off,
+                "static" => Animation::Static(self.color),
+                "breathing" | "rainbow-breathing" => Animation::Breathing {
+                    color: self.color,
+                    period: 3.0,
+                },
+                "flashing" | "red-pulse" => Animation::Heartbeat { color: self.color },
+                "rainbow" => Animation::Rainbow {
+                    cycles_per_sec: 0.1,
+                    spread: 360.0,
+                },
+                "spectrum-cycle" | "spectrum-cycle-chase" => Animation::SpectrumCycle {
+                    cycles_per_sec: 0.1,
+                },
+                "wave" | "wave-propagation" => Animation::Wave {
+                    c1: self.color,
+                    c2: self.color2,
+                },
+                _ => Animation::Static(self.color),
+            },
+        }
+    }
+
+    fn uses_color(&self) -> bool {
+        match self.pick {
+            Pick::Anim(i) => anim_uses_color(Animation::names()[i].0),
+            Pick::Fw(i) => fw_uses_color(Effect::all()[i].0),
+        }
+    }
+
+    fn mods(&self) -> fx::Mods {
+        fx::Mods {
+            saturation: self.sat_scale,
+            brightness: self.bright,
+            speed: self.speed,
+        }
+    }
+
+    fn frame_colors(&self) -> Vec<Rgb> {
+        self.anim()
+            .render(self.start.elapsed().as_secs_f32(), self.leds, self.mods())
+    }
+
+    fn persist(&self) {
+        let d = config::Defaults {
+            zone: Some(self.zone_idx),
+            leds: Some(self.leds),
+            anim: Some(match self.pick {
+                Pick::Anim(i) => Animation::names()[i].0.to_string(),
+                Pick::Fw(i) => format!("fw:{}", Effect::all()[i].0),
+            }),
+            color: Some(format!(
+                "{:02x}{:02x}{:02x}",
+                self.color.r, self.color.g, self.color.b
+            )),
+            color2: Some(format!(
+                "{:02x}{:02x}{:02x}",
+                self.color2.r, self.color2.g, self.color2.b
+            )),
+            saturation: Some(self.sat_scale),
+            brightness: Some(self.bright),
+            speed: Some(self.speed),
+            fps: Some(self.fps),
+            theme: Some(self.theme_idx),
+            lang: Some(lang()),
+            close_action: self.remembered_close.clone(),
+        };
+        let _ = config::save(&d);
+    }
+
+    /// Effects that take two colours.
+    fn two_color(&self) -> bool {
+        matches!(self.pick, Pick::Anim(i) if matches!(
+            Animation::names()[i].0,
+            "dual" | "collide" | "wave" | "aurora" | "comet" | "breathe-gradient"
+        ))
+    }
+
+    fn select_alt(&mut self, alt: bool) {
+        if self.editing_alt == alt {
+            return;
+        }
+        self.editing_alt = alt;
+        let c = self.active_color();
+        self.set_color(c);
+    }
+
+    /// The colour the picker is editing.
+    fn active_color(&self) -> Rgb {
+        if self.editing_alt {
+            self.color2
+        } else {
+            self.color
+        }
+    }
+
+    fn store_color(&mut self, c: Rgb) {
+        if self.editing_alt {
+            self.color2 = c;
+        } else {
+            self.color = c;
+        }
+    }
+
+    fn set_color(&mut self, c: Rgb) {
+        self.store_color(c);
+        let (h, s, v) = c.to_hsv();
+        self.hue = h;
+        self.sat = s;
+        self.val = v;
+        self.hex_buf = format!("{:02X}{:02X}{:02X}", c.r, c.g, c.b);
+    }
+
+    fn report_line(&self) -> String {
+        let (ch, n) = match &self.link {
+            Link::Direct { direct_ch, .. } => (*direct_ch, self.leds),
+            Link::ConfigOnly(_) => (self.zone_idx as u8, self.leds),
+        };
+        let frame = self.frame_colors();
+        let first = frame.first().copied().unwrap_or(Rgb::new(0, 0, 0));
+        format!(
+            "EC 40 {:02X} 00 {:02X} {:02X} {:02X} {:02X}",
+            ch | 0x80,
+            n.min(255),
+            first.r,
+            first.g,
+            first.b
+        )
+    }
+}
+
+fn open_controller(zone_idx: usize) -> Result<(AuraController, usize, u8), String> {
+    let dev = crate::hid::enumerate()
+        .into_iter()
+        .find(|d| d.vendor_id == 0x0B05 && d.output_report_len == 65)
+        .ok_or_else(|| "未找到 Aura 控制器".to_string())?;
+    let ctl = AuraController::open(dev)?;
+    let zone = ctl
+        .zones
+        .get(zone_idx)
+        .ok_or_else(|| format!("分区 {zone_idx} 不存在"))?;
+    let direct_ch = zone.direct_channel;
+    Ok((ctl, zone_idx, direct_ch))
+}
+
+fn install_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let load = |fonts: &mut egui::FontDefinitions, key: &str, path: &str| {
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                fonts
+                    .font_data
+                    .insert(key.to_owned(), Arc::new(egui::FontData::from_owned(bytes)));
+                true
+            }
+            Err(_) => false,
+        }
+    };
+
+    let has_ui = load(&mut fonts, "ui", r"C:\Windows\Fonts\segoeui.ttf");
+    let has_mono = load(&mut fonts, "mono", r"C:\Windows\Fonts\consola.ttf");
+    let has_cjk = load(&mut fonts, "cjk", r"C:\Windows\Fonts\Deng.ttf");
+
+    if has_ui {
+        fonts
+            .families
+            .get_mut(&FontFamily::Proportional)
+            .unwrap()
+            .insert(0, "ui".into());
+    }
+    if has_mono {
+        fonts
+            .families
+            .get_mut(&FontFamily::Monospace)
+            .unwrap()
+            .insert(0, "mono".into());
+    }
+    if has_cjk {
+        fonts
+            .families
+            .get_mut(&FontFamily::Proportional)
+            .unwrap()
+            .push("cjk".into());
+        fonts
+            .families
+            .get_mut(&FontFamily::Monospace)
+            .unwrap()
+            .push("cjk".into());
+    }
+    ctx.set_fonts(fonts);
+}
+
+fn install_style(ctx: &egui::Context) {
+    ctx.set_theme(egui::ThemePreference::Dark);
+    ctx.all_styles_mut(|style| {
+        style.visuals = egui::Visuals::dark();
+        style.visuals.panel_fill = bg();
+        style.visuals.window_fill = card();
+        style.visuals.extreme_bg_color = rail_bg();
+        style.visuals.override_text_color = Some(TEXT);
+        style.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, hairline());
+        style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, hairline());
+        style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, hairline());
+        style.visuals.selection.bg_fill = raised();
+        style.visuals.selection.stroke = Stroke::new(1.0, accent());
+        style.spacing.item_spacing = Vec2::new(8.0, 8.0);
+        style.text_styles = [
+            (TextStyle::Small, FontId::proportional(12.0)),
+            (TextStyle::Body, FontId::proportional(14.0)),
+            (TextStyle::Button, FontId::proportional(14.0)),
+            (TextStyle::Heading, FontId::proportional(17.0)),
+            (TextStyle::Monospace, FontId::monospace(12.0)),
+        ]
+        .into();
+    });
+}
+
+// --- custom widgets ---------------------------------------------------------
+
+fn sv_canvas(ui: &mut egui::Ui, hue: f32, sat: &mut f32, val: &mut f32) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(168.0), Sense::click_and_drag());
+
+    let hc = Rgb::from_hsv(hue, 1.0, 1.0);
+    let pure = Color32::from_rgb(hc.r, hc.g, hc.b);
+
+    let mut mesh = egui::Mesh::default();
+    let i0 = mesh.vertices.len() as u32;
+    mesh.colored_vertex(rect.left_top(), Color32::WHITE);
+    let i1 = mesh.vertices.len() as u32;
+    mesh.colored_vertex(rect.right_top(), pure);
+    let i2 = mesh.vertices.len() as u32;
+    mesh.colored_vertex(rect.right_bottom(), Color32::BLACK);
+    let i3 = mesh.vertices.len() as u32;
+    mesh.colored_vertex(rect.left_bottom(), Color32::BLACK);
+    mesh.add_triangle(i0, i1, i2);
+    mesh.add_triangle(i0, i2, i3);
+    ui.painter().add(egui::Shape::mesh(mesh));
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::ZERO,
+        Stroke::new(1.0, hairline()),
+        egui::StrokeKind::Inside,
+    );
+
+    let mut changed = false;
+    if (resp.clicked() || resp.dragged()) && resp.interact_pointer_pos().is_some() {
+        let p = resp.interact_pointer_pos().unwrap();
+        *sat = ((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+        *val = 1.0 - ((p.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
+        changed = true;
+    }
+
+    let p = egui::pos2(
+        rect.left() + *sat * rect.width(),
+        rect.top() + (1.0 - *val) * rect.height(),
+    );
+    ui.painter().circle_stroke(p, 6.0, Stroke::new(1.5, Color32::WHITE));
+    ui.painter()
+        .circle_stroke(p, 7.5, Stroke::new(1.0, Color32::from_black_alpha(140)));
+    changed
+}
+
+fn hue_rail(ui: &mut egui::Ui, hue: &mut f32) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(22.0, 168.0), Sense::click_and_drag());
+
+    const SEGS: usize = 24;
+    let mut mesh = egui::Mesh::default();
+    for i in 0..=SEGS {
+        let t = i as f32 / SEGS as f32;
+        let c = Rgb::from_hsv(t * 360.0, 1.0, 1.0);
+        let col = Color32::from_rgb(c.r, c.g, c.b);
+        let y = rect.top() + t * rect.height();
+        mesh.colored_vertex(egui::pos2(rect.left(), y), col);
+        mesh.colored_vertex(egui::pos2(rect.right(), y), col);
+        if i < SEGS {
+            let a = (i * 2) as u32;
+            mesh.add_triangle(a, a + 1, a + 2);
+            mesh.add_triangle(a + 1, a + 2, a + 3);
+        }
+    }
+    ui.painter().add(egui::Shape::mesh(mesh));
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::ZERO,
+        Stroke::new(1.0, hairline()),
+        egui::StrokeKind::Inside,
+    );
+
+    let mut changed = false;
+    if (resp.clicked() || resp.dragged()) && resp.interact_pointer_pos().is_some() {
+        let p = resp.interact_pointer_pos().unwrap();
+        *hue = (((p.y - rect.top()) / rect.height()).clamp(0.0, 1.0) * 360.0).min(359.9);
+        changed = true;
+    }
+
+    let y = rect.top() + (*hue / 360.0) * rect.height();
+    let bar = Rect::from_min_max(
+        egui::pos2(rect.left() - 3.0, y - 1.5),
+        egui::pos2(rect.right() + 3.0, y + 1.5),
+    );
+    ui.painter().rect_filled(bar, CornerRadius::same(2), Color32::WHITE);
+    changed
+}
+
+/// The LEDs plus their index ticks — the signature detail.
+fn led_strip(ui: &mut egui::Ui, frame: &[Rgb]) {
+    let n = frame.len().clamp(1, 24);
+    let d = 36.0;
+    let gap = 18.0;
+    let total = n as f32 * d + (n - 1) as f32 * gap;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 72.0), Sense::hover());
+    let x0 = rect.left() + ((rect.width() - total) / 2.0).max(0.0);
+    let cy = rect.top() + d / 2.0 + 4.0;
+
+    for (i, c) in frame.iter().take(n).enumerate() {
+        let x = x0 + i as f32 * (d + gap) + d / 2.0;
+        let center = egui::pos2(x, cy);
+        let col = Color32::from_rgb(c.r, c.g, c.b);
+        ui.painter().circle_filled(center, d / 2.0, col);
+        ui.painter().circle_stroke(
+            center,
+            d / 2.0,
+            Stroke::new(1.0, Color32::from_white_alpha(30)),
+        );
+        ui.painter().text(
+            egui::pos2(x, cy + d / 2.0 + 14.0),
+            egui::Align2::CENTER_CENTER,
+            format!("{i}"),
+            FontId::monospace(10.0),
+            MUTED,
+        );
+    }
+}
+
+fn section_label(ui: &mut egui::Ui, text: &str) {
+    ui.label(RichText::new(text).size(12.0).color(MUTED));
+    ui.add_space(8.0);
+}
+
+/// One navigation row: 32 high, 8 radius, amber tick when selected.
+fn row(ui: &mut egui::Ui, label: &str, selected: bool) -> (bool, Rect) {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::click());
+
+    if selected || resp.hovered() {
+        let fill = if selected {
+            raised()
+        } else {
+            Color32::from_white_alpha(6)
+        };
+        ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+    }
+    if selected {
+        let tick = Rect::from_min_size(
+            egui::pos2(rect.left() + 6.0, rect.top() + 10.0),
+            Vec2::new(2.0, 12.0),
+        );
+        ui.painter().rect_filled(tick, CornerRadius::same(1), accent());
+    }
+    ui.painter().text(
+        egui::pos2(rect.left() + 16.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(14.0),
+        if selected { TEXT } else { TEXT2 },
+    );
+    ui.add_space(2.0);
+    (resp.clicked(), rect)
+}
+
+/// Row of small buttons for choosing the zone.
+fn zone_picker(ui: &mut egui::Ui, current: &mut usize, count: usize) -> bool {
+    let mut changed = false;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::hover());
+    ui.painter().text(
+        egui::pos2(rect.left(), rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        tr("分区", "Zone"),
+        FontId::proportional(12.0),
+        MUTED,
+    );
+    let shown = count.clamp(1, 6);
+    let mut x = rect.right() - shown as f32 * 28.0 + 4.0;
+    for z in 0..shown {
+        let cell = Rect::from_min_size(egui::pos2(x, rect.center().y - 11.0), Vec2::new(24.0, 22.0));
+        let resp = ui.interact(cell, ui.id().with(("zone", z)), Sense::click());
+        let active = *current == z;
+        let fill = if active {
+            raised()
+        } else if resp.hovered() {
+            Color32::from_white_alpha(8)
+        } else {
+            Color32::TRANSPARENT
+        };
+        ui.painter().rect_filled(cell, CornerRadius::same(6), fill);
+        if active {
+            ui.painter().rect_stroke(
+                cell,
+                CornerRadius::same(6),
+                Stroke::new(1.0, accent()),
+                egui::StrokeKind::Inside,
+            );
+        }
+        ui.painter().text(
+            cell.center(),
+            egui::Align2::CENTER_CENTER,
+            format!("{z}"),
+            FontId::monospace(11.0),
+            if active { TEXT } else { MUTED },
+        );
+        if resp.clicked() && !active {
+            *current = z;
+            changed = true;
+        }
+        x += 28.0;
+    }
+    changed
+}
+
+/// Four palette dots; returns the newly chosen index.
+fn theme_picker(ui: &mut egui::Ui, current: usize) -> Option<usize> {
+    let mut picked = None;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
+    ui.painter().text(
+        egui::pos2(rect.left(), rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        tr("主题", "Theme"),
+        FontId::proportional(12.0),
+        MUTED,
+    );
+    let mut x = rect.right() - PALETTES.len() as f32 * 26.0 + 8.0;
+    for (i, p) in PALETTES.iter().enumerate() {
+        let cell = Rect::from_center_size(
+            egui::pos2(x + 8.0, rect.center().y),
+            Vec2::splat(16.0),
+        );
+        let resp = ui.interact(cell, ui.id().with(("theme", i)), Sense::click());
+        ui.painter().circle_filled(cell.center(), 8.0, p.accent);
+        ui.painter().circle_stroke(
+            cell.center(),
+            8.0,
+            Stroke::new(
+                if i == current { 1.5 } else { 1.0 },
+                if i == current {
+                    TEXT
+                } else if resp.hovered() {
+                    Color32::from_white_alpha(90)
+                } else {
+                    Color32::from_white_alpha(28)
+                },
+            ),
+        );
+        if resp.clicked() && i != current {
+            picked = Some(i);
+        }
+        x += 26.0;
+    }
+    picked
+}
+
+/// A gear drawn with strokes, so it stays crisp at 14 px.
+fn gear_icon(ui: &egui::Ui, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let r = rect.width() * 0.30;
+    let p = ui.painter();
+    for i in 0..8 {
+        let a = i as f32 * std::f32::consts::TAU / 8.0;
+        let (s, co) = a.sin_cos();
+        let d = Vec2::new(co, s);
+        let t = Vec2::new(-s, co) * (r * 0.28);
+        let base = c + d * (r * 0.95);
+        let tip = c + d * (r * 1.42);
+        p.line_segment([base - t, tip - t], Stroke::new(1.6, color));
+        p.line_segment([base + t, tip + t], Stroke::new(1.6, color));
+    }
+    p.circle_stroke(c, r, Stroke::new(1.6, color));
+    p.circle_stroke(c, r * 0.38, Stroke::new(1.6, color));
+}
+
+/// Settings entry, right-aligned with its gear.
+fn settings_row(ui: &mut egui::Ui, active: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::click());
+    if active {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(8), raised());
+    } else if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(8), Color32::from_white_alpha(6));
+    }
+    let color = if active || resp.hovered() { TEXT } else { TEXT2 };
+    ui.painter().text(
+        egui::pos2(rect.left() + 4.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        format!("v{}", env!("CARGO_PKG_VERSION")),
+        FontId::monospace(10.0),
+        Color32::from_white_alpha(70),
+    );
+    let gear = Rect::from_center_size(
+        egui::pos2(rect.right() - 10.0, rect.center().y),
+        Vec2::splat(15.0),
+    );
+    gear_icon(ui, gear, color);
+    ui.painter().text(
+        egui::pos2(gear.left() - 10.0, rect.center().y),
+        egui::Align2::RIGHT_CENTER,
+        tr("设置", "Settings"),
+        FontId::proportional(14.0),
+        color,
+    );
+    resp.clicked()
+}
+
+fn kv(ui: &mut egui::Ui, key: &str, val: &str) {
+    let w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 24.0), Sense::hover());
+    ui.painter().text(
+        egui::pos2(rect.left(), rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        key,
+        FontId::proportional(12.0),
+        MUTED,
+    );
+    ui.painter().text(
+        egui::pos2(rect.right(), rect.center().y),
+        egui::Align2::RIGHT_CENTER,
+        val,
+        FontId::monospace(12.0),
+        TEXT2,
+    );
+}
+
+fn swatch(ui: &mut egui::Ui, rgb: [u8; 3]) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+    let c = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+    ui.painter().rect_filled(rect, CornerRadius::same(6), c);
+    let ring = if resp.hovered() {
+        Stroke::new(1.0, Color32::from_white_alpha(120))
+    } else {
+        Stroke::new(1.0, hairline())
+    };
+    ui.painter()
+        .rect_stroke(rect, CornerRadius::same(6), ring, egui::StrokeKind::Inside);
+    resp
+}
+
+/// Two-state switch for the numeric channel group.
+fn segmented(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
+    segmented_w(ui, label, active, 56.0)
+}
+
+fn segmented_w(ui: &mut egui::Ui, label: &str, active: bool, width: f32) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::click());
+    if active {
+        ui.painter().rect_filled(rect, CornerRadius::same(6), raised());
+    } else if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(6), Color32::from_white_alpha(6));
+    }
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(12.0),
+        if active { TEXT } else { MUTED },
+    );
+    resp.clicked()
+}
+
+/// One colour channel: label, slider and an editable numeric field.
+fn channel(ui: &mut egui::Ui, label: &str, value: &mut f32, max: f32, tint: Color32) -> bool {
+    channel_w(ui, label, value, max, tint, 18.0, true)
+}
+
+fn channel_w(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut f32,
+    max: f32,
+    tint: Color32,
+    label_w: f32,
+    mono: bool,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
+
+        let (lab, _) = ui.allocate_exact_size(Vec2::new(label_w, 22.0), Sense::hover());
+        let font = if mono {
+            FontId::monospace(11.0)
+        } else {
+            FontId::proportional(11.0)
+        };
+        ui.painter()
+            .text(lab.left_center(), egui::Align2::LEFT_CENTER, label, font, MUTED);
+
+        let slider_w = (ui.available_width() - 64.0).max(80.0);
+        let (rect, resp) =
+            ui.allocate_exact_size(Vec2::new(slider_w, 22.0), Sense::click_and_drag());
+        if (resp.clicked() || resp.dragged()) && resp.interact_pointer_pos().is_some() {
+            let p = resp.interact_pointer_pos().unwrap();
+            let t = ((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+            *value = (t * max).round();
+            changed = true;
+        }
+
+        let track = Rect::from_center_size(rect.center(), Vec2::new(rect.width(), 4.0));
+        ui.painter()
+            .rect_filled(track, CornerRadius::same(2), raised());
+        let t = (*value / max).clamp(0.0, 1.0);
+        let fill = Rect::from_min_size(track.min, Vec2::new(track.width() * t, 4.0));
+        ui.painter().rect_filled(fill, CornerRadius::same(2), tint);
+        let knob = egui::pos2(track.left() + track.width() * t, track.center().y);
+        ui.painter().circle_filled(knob, 6.0, Color32::WHITE);
+        ui.painter()
+            .circle_stroke(knob, 6.0, Stroke::new(1.0, Color32::from_black_alpha(90)));
+
+        ui.add_space(10.0);
+        let mut v = *value;
+        let drag = ui.add(
+            egui::DragValue::new(&mut v)
+                .range(0.0..=max)
+                .speed(1.0)
+                .max_decimals(0),
+        );
+        if drag.changed() {
+            *value = v;
+            changed = true;
+        }
+    });
+    ui.add_space(6.0);
+    changed
+}
+// --- app --------------------------------------------------------------------
+
+impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        ctx.request_repaint_after(Duration::from_millis(1000 / self.fps));
+
+        if SHOW_REQUEST.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            self.close_prompt = false;
+        }
+        if QUIT_REQUEST.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            self.allow_close = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+
+        // Closing hides to the tray unless the user picked "close" in the prompt.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            match self.remembered_close.as_deref() {
+                Some("close") => {
+                    self.allow_close = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Some("tray") => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                }
+                _ => self.close_prompt = true,
+            }
+        }
+        if let Link::Direct { ctl, .. } = &self.link {
+            let zone_idx = self.zone_idx;
+            if let Pick::Fw(i) = self.pick {
+                // One command puts the channel into that firmware effect.
+                if self.fw_sent != Some(i) {
+                    if let (Some(z), Some((name, _))) =
+                        (ctl.zones.get(zone_idx).cloned(), Effect::all().get(i))
+                    {
+                        if let Some(e) = Effect::from_name(name) {
+                            let _ = ctl.send_effect(&z, e, self.color, self.leds);
+                        }
+                    }
+                    self.fw_sent = Some(i);
+                }
+            } else if self.last_send.elapsed() >= Duration::from_millis(1000 / self.fps) {
+                if let Some(z) = ctl.zones.get(zone_idx).cloned() {
+                    let frame = self.frame_colors();
+                    let _ = ctl.send_direct(&z, &frame);
+                }
+                self.last_send = Instant::now();
+            }
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let full = ui.available_rect_before_wrap();
+        let rail_rect = Rect::from_min_size(full.min, Vec2::new(RAIL_W, full.height()));
+        let main_rect = Rect::from_min_max(
+            egui::pos2(full.min.x + RAIL_W, full.min.y),
+            full.max,
+        );
+
+        ui.painter().rect_filled(full, CornerRadius::ZERO, bg());
+        ui.painter().rect_filled(rail_rect, CornerRadius::ZERO, rail_bg());
+
+        {
+            let mut rail = ui.new_child(
+                egui::UiBuilder::new().max_rect(rail_rect.shrink(16.0)),
+            );
+            rail.set_clip_rect(rail_rect);
+            self.rail_body(&mut rail);
+        }
+        if self.close_prompt {
+            self.close_dialog(ui.ctx());
+        }
+
+        // Crossfade between the two pages: the outgoing one drifts left and
+        // fades, the incoming one rises into place. One curve, 180 ms.
+        let t = ui.ctx().animate_value_with_time(
+            egui::Id::new("page_fade"),
+            if self.page == Page::Settings { 1.0 } else { 0.0 },
+            0.18,
+        );
+        let content = main_rect.shrink(PAD);
+
+        if t < 0.999 {
+            let mut main = ui.new_child(
+                egui::UiBuilder::new().max_rect(content.translate(Vec2::new(-36.0 * t, 0.0))),
+            );
+            main.set_clip_rect(main_rect);
+            main.set_opacity(1.0 - t);
+            self.main_body(&mut main);
+        }
+        if t > 0.001 {
+            let mut settings = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(content.translate(Vec2::new(36.0 * (1.0 - t), 8.0 * (1.0 - t)))),
+            );
+            settings.set_clip_rect(main_rect);
+            settings.set_opacity(t);
+            self.settings_body(&mut settings);
+        }
+    }
+}
+
+impl App {
+    fn close_dialog(&mut self, ctx: &egui::Context) {
+        let has_tray = self.tray.is_some();
+        egui::Window::new(tr("关闭 aura-rs", "Close aura-rs"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 12.0);
+                ui.set_min_width(300.0);
+                ui.label(
+                    RichText::new(tr(
+                        "灯效会随窗口一起停止。收进托盘可以继续播放。",
+                        "Lighting stops with the window. Keeping it in the tray keeps the effect running.",
+                    ))
+                    .size(12.0)
+                    .color(TEXT2),
+                );
+                ui.checkbox(
+                    &mut self.remember_close,
+                    tr("记住这个选择，不再提示", "Remember this choice"),
+                );
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            has_tray,
+                            egui::Button::new(RichText::new(tr("最小化到托盘", "Keep in tray")).size(13.0))
+                                .min_size(Vec2::new(120.0, 32.0)),
+                        )
+                        .clicked()
+                    {
+                        self.close_prompt = false;
+                        if self.remember_close {
+                            self.remembered_close = Some("tray".into());
+                            self.persist();
+                        }
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new(tr("直接关闭", "Close")).size(13.0))
+                                .min_size(Vec2::new(96.0, 32.0)),
+                        )
+                        .clicked()
+                    {
+                        self.close_prompt = false;
+                        if self.remember_close {
+                            self.remembered_close = Some("close".into());
+                            self.persist();
+                        }
+                        self.allow_close = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new(tr("取消", "Cancel")).size(13.0))
+                                .min_size(Vec2::new(72.0, 32.0)),
+                        )
+                        .clicked()
+                    {
+                        self.close_prompt = false;
+                    }
+                });
+            });
+    }
+
+    fn settings_body(&mut self, ui: &mut egui::Ui) {
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
+
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(tr("设置", "Settings")).size(22.0).color(TEXT));
+        });
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(tr("影响整个程序，写入 aura-rs.defaults.txt", "Applies to the whole app; written to aura-rs.defaults.txt"))
+                .size(12.0)
+                .color(MUTED),
+        );
+        ui.add_space(24.0);
+
+        egui::Frame::NONE
+            .fill(card())
+            .corner_radius(CornerRadius::same(16))
+            .inner_margin(Margin::same(20))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+
+                let mut auto = self.autostart;
+                if ui
+                    .checkbox(&mut auto, tr("开机自启（登录后在后台运行守护进程）", "Start at logon (run the daemon in the background)"))
+                    .changed()
+                {
+                    let ok = crate::ffi::set_autostart(auto);
+                    self.autostart = crate::ffi::autostart_enabled();
+                    self.autostart_failed = !ok;
+                }
+                ui.add_space(4.0);
+                if self.autostart_failed {
+                    let reason = crate::ffi::AUTOSTART_ERROR
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.clone())
+                        .unwrap_or_else(|| "未知原因".to_string());
+                    ui.label(
+                        RichText::new(format!("写入失败：{reason}"))
+                            .size(11.0)
+                            .color(Color32::from_rgb(0xe5, 0x48, 0x4d)),
+                    );
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(tr("可改用管理员运行 scripts\\install-daemon.ps1", "Or run scripts\\install-daemon.ps1 as administrator"))
+                            .size(11.0)
+                            .color(MUTED),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(
+                            tr("只负责登录后拉起守护进程；LightingService 需要单独停用（见 scripts）。", "Only starts the daemon at logon; LightingService must be stopped separately (see scripts)."),
+                        )
+                        .size(11.0)
+                        .color(MUTED),
+                    );
+                    if self.autostart {
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(format!("已生效：{}", crate::ffi::autostart_detail()))
+                                .size(11.0)
+                                .color(Color32::from_rgb(0x4c, 0xc3, 0x8a)),
+                        );
+                    }
+                }
+
+                ui.add_space(20.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(tr("灯珠数", "LEDs")).size(12.0).color(TEXT2));
+                    ui.add_space(12.0);
+                    let mut n = self.leds as f32;
+                    if ui
+                        .add(egui::DragValue::new(&mut n).range(1.0..=64.0).speed(1.0))
+                        .changed()
+                    {
+                        self.leds = n as usize;
+                        self.persist();
+                    }
+                    ui.add_space(12.0);
+                    ui.label(RichText::new(tr("与灯带实际颗数一致", "must match the strip")).size(11.0).color(MUTED));
+                });
+            });
+
+        ui.add_space(16.0);
+        egui::Frame::NONE
+            .fill(card())
+            .corner_radius(CornerRadius::same(16))
+            .inner_margin(Margin::same(20))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(RichText::new(tr("关于", "About")).size(12.0).color(MUTED));
+                ui.add_space(8.0);
+                kv(ui, tr("版本", "Version"), env!("CARGO_PKG_VERSION"));
+                let fw = match &self.link {
+                    Link::Direct { ctl, .. } if !ctl.firmware.is_empty() => ctl.firmware.clone(),
+                    _ => "—".to_string(),
+                };
+                kv(ui, tr("固件", "Firmware"), &fw);
+                kv(ui, tr("主板", "Board"), &self.board);
+                kv(ui, tr("控制器", "Controller"), "0B05:19AF");
+            });
+
+        ui.add_space(24.0);
+        if ui
+            .add(
+                egui::Button::new(RichText::new(tr("返回", "Back")).size(14.0).color(TEXT))
+                    .fill(raised())
+                    .corner_radius(CornerRadius::same(8))
+                    .min_size(Vec2::new(96.0, 34.0)),
+            )
+            .clicked()
+        {
+            self.page = Page::Main;
+        }
+    }
+
+    fn rail_body(&mut self, ui: &mut egui::Ui) {
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
+
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("aura-rs").size(17.0).color(TEXT));
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                let (dot, label) = match &self.link {
+                    Link::Direct { .. } => (accent(), tr("直连", "Live")),
+                    Link::ConfigOnly(_) => (MUTED, tr("仅设置", "Config")),
+                };
+                ui.label(RichText::new(label).size(11.0).color(MUTED));
+                ui.add_space(2.0);
+                ui.label(RichText::new("●").size(7.0).color(dot));
+            });
+        });
+
+        ui.add_space(24.0);
+        section_label(ui, tr("灯效", "Effects"));
+
+        let mut pick: Option<Pick> = None;
+        let mut selected_rect: Option<Rect> = None;
+        let anims = Animation::names();
+        let fws = Effect::all();
+        let list_h = (ui.available_height() - 212.0).max(150.0);
+        egui::ScrollArea::vertical()
+            .id_salt("rail_scroll")
+            .max_height(list_h)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                for (i, (_, zh, en)) in anims.iter().enumerate() {
+                    let (hit, rect) = row(ui, tr(zh, en), self.pick == Pick::Anim(i));
+                    if hit {
+                        pick = Some(Pick::Anim(i));
+                    }
+                    if self.pick == Pick::Anim(i) {
+                        selected_rect = Some(rect);
+                    }
+                }
+                ui.add_space(20.0);
+                section_label(ui, tr("固件效果", "Firmware"));
+                for (i, (id, _)) in fws.iter().enumerate() {
+                    let (zh, en) = fw_label(id);
+                    let (hit, rect) = row(ui, tr(zh, en), self.pick == Pick::Fw(i));
+                    if hit {
+                        pick = Some(Pick::Fw(i));
+                    }
+                    if self.pick == Pick::Fw(i) {
+                        selected_rect = Some(rect);
+                    }
+                }
+
+                // Bring the current selection into view once, on first show.
+                if !self.scrolled {
+                    if let Some(rect) = selected_rect {
+                        ui.scroll_to_rect(rect, Some(Align::Center));
+                        self.scrolled = true;
+                    }
+                }
+            });
+        if let Some(p) = pick {
+            if p != self.pick {
+                self.pick = p;
+                self.fw_sent = None;
+                self.persist();
+            }
+            // Choosing an effect is an action on the main page; leaving the
+            // user stranded in settings would hide the result of their click.
+            self.page = Page::Main;
+        }
+
+        ui.add_space(24.0);
+        section_label(ui, tr("硬件", "Hardware"));
+        let count = match &self.link {
+            Link::Direct { ctl, .. } => ctl.zones.len(),
+            Link::ConfigOnly(_) => 4,
+        };
+        if zone_picker(ui, &mut self.zone_idx, count) {
+            self.fw_sent = None;
+            self.persist();
+        }
+        kv(ui, tr("灯珠", "LEDs"), &format!("{}", self.leds));
+        let fw = match &self.link {
+            Link::Direct { ctl, .. } => {
+                if ctl.firmware.is_empty() {
+                    "—".to_string()
+                } else {
+                    ctl.firmware.clone()
+                }
+            }
+            Link::ConfigOnly(_) => "—".to_string(),
+        };
+        kv(ui, tr("固件", "Firmware"), &fw);
+        if !self.board.is_empty() {
+            kv(ui, tr("主板", "Board"), &self.board);
+        }
+        ui.add_space(8.0);
+        if let Some(idx) = theme_picker(ui, self.theme_idx) {
+            self.theme_idx = idx;
+            THEME.store(idx, std::sync::atomic::Ordering::Relaxed);
+            install_style(ui.ctx());
+            self.persist();
+        }
+
+        // Bottom-right corner of the rail.
+        ui.add_space(10.0);
+        if settings_row(ui, self.page == Page::Settings) {
+            self.page = Page::Settings;
+        }
+    }
+
+    fn main_body(&mut self, ui: &mut egui::Ui) {
+        let status_h = 24.0;
+        egui::ScrollArea::vertical()
+            .id_salt("main_scroll")
+            .max_height((ui.available_height() - status_h).max(120.0))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
+        let frame = self.frame_colors();
+
+        // --- top bar: language switch ----------------------------------------
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                if segmented_w(ui, "English", lang() == 1, 62.0) && lang() != 1 {
+                    LANG.store(1, std::sync::atomic::Ordering::Relaxed);
+                    self.persist();
+                }
+                ui.add_space(2.0);
+                if segmented_w(ui, "中文", lang() == 0, 46.0) && lang() != 0 {
+                    LANG.store(0, std::sync::atomic::Ordering::Relaxed);
+                    self.persist();
+                }
+            });
+        });
+        ui.add_space(8.0);
+
+        // --- preview --------------------------------------------------------
+        egui::Frame::NONE
+            .fill(card())
+            .corner_radius(CornerRadius::same(16))
+            .inner_margin(Margin::same(20))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(tr("预览", "Preview")).size(13.0).color(TEXT2));
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(if lang() == 1 {
+                                format!("{} LEDs · zone {}", self.leds, self.zone_idx)
+                            } else {
+                                format!("{} 颗 · 分区 {}", self.leds, self.zone_idx)
+                            })
+                                .size(11.0)
+                                .color(MUTED),
+                        );
+                    });
+                });
+                ui.add_space(12.0);
+                led_strip(ui, &frame);
+                if matches!(self.pick, Pick::Fw(_)) {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(tr("由控制器固件执行，上图为近似预览", "Runs in the controller; preview is approximate"))
+                            .size(11.0)
+                            .color(MUTED),
+                    );
+                }
+            });
+
+        ui.add_space(16.0);
+
+        // --- colour ---------------------------------------------------------
+        egui::Frame::NONE
+            .fill(card())
+            .corner_radius(CornerRadius::same(16))
+            .inner_margin(Margin::same(20))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(tr("颜色", "Colour")).size(13.0).color(TEXT2));
+                    if self.two_color() {
+                        ui.add_space(12.0);
+                        if segmented(ui, tr("主色", "Primary"), !self.editing_alt) {
+                            self.select_alt(false);
+                        }
+                        ui.add_space(2.0);
+                        if segmented(ui, tr("副色", "Secondary"), self.editing_alt) {
+                            self.select_alt(true);
+                        }
+                    }
+                    if !self.uses_color() {
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(tr("该灯效自带配色，基础色不参与", "This effect brings its own colours"))
+                                    .size(11.0)
+                                    .color(MUTED),
+                            );
+                        });
+                    }
+                });
+                ui.add_space(12.0);
+
+                let mut moved = false;
+                ui.horizontal_top(|ui| {
+                    moved |= sv_canvas(ui, self.hue, &mut self.sat, &mut self.val);
+                    ui.add_space(16.0);
+                    moved |= hue_rail(ui, &mut self.hue);
+                    ui.add_space(20.0);
+
+                    ui.vertical(|ui| {
+                        ui.set_width(ui.available_width());
+
+                        // current colour + hex
+                        ui.horizontal(|ui| {
+                            let (chip, _) =
+                                ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
+                            let shown = self.active_color();
+                            let col = Color32::from_rgb(shown.r, shown.g, shown.b);
+                            ui.painter().rect_filled(chip, CornerRadius::same(10), col);
+                            ui.painter().rect_stroke(
+                                chip,
+                                CornerRadius::same(10),
+                                Stroke::new(1.0, hairline()),
+                                egui::StrokeKind::Inside,
+                            );
+                            ui.add_space(12.0);
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(tr("十六进制", "Hex")).size(11.0).color(MUTED));
+                                ui.add_space(4.0);
+                                let edit = ui.add(
+                                    egui::TextEdit::singleline(&mut self.hex_buf)
+                                        .desired_width(104.0)
+                                        .font(FontId::monospace(13.0)),
+                                );
+                                if edit.changed() {
+                                    if let Some(c) = Rgb::parse(&self.hex_buf) {
+                                        let (h, s, v) = c.to_hsv();
+                                        self.color = c;
+                                        self.hue = h;
+                                        self.sat = s;
+                                        self.val = v;
+                                    }
+                                }
+                            });
+                        });
+
+                        ui.add_space(16.0);
+
+                        // RGB / HSV switch
+                        ui.horizontal(|ui| {
+                            if segmented(ui, "RGB", self.chan == Chan::Rgb) {
+                                self.chan = Chan::Rgb;
+                            }
+                            ui.add_space(2.0);
+                            if segmented(ui, "HSV", self.chan == Chan::Hsv) {
+                                self.chan = Chan::Hsv;
+                            }
+                        });
+                        ui.add_space(10.0);
+
+                        match self.chan {
+                            Chan::Rgb => {
+                                let (mut r, mut g, mut b) = (
+                                    self.color.r as f32,
+                                    self.color.g as f32,
+                                    self.color.b as f32,
+                                );
+                                let mut hit = false;
+                                hit |= channel(ui, "R", &mut r, 255.0, Color32::from_rgb(0xd0, 0x4a, 0x4a));
+                                hit |= channel(ui, "G", &mut g, 255.0, Color32::from_rgb(0x3f, 0xa5, 0x6b));
+                                hit |= channel(ui, "B", &mut b, 255.0, Color32::from_rgb(0x4a, 0x7d, 0xd0));
+                                if hit {
+                                    self.set_color(Rgb::new(
+                                        r as u8,
+                                        g as u8,
+                                        b as u8,
+                                    ));
+                                }
+                            }
+                            Chan::Hsv => {
+                                let (mut h, mut s, mut v) =
+                                    (self.hue, self.sat * 100.0, self.val * 100.0);
+                                let hc = Rgb::from_hsv(h, 1.0, 1.0);
+                                let mut hit = false;
+                                hit |= channel(ui, "H", &mut h, 359.0, Color32::from_rgb(hc.r, hc.g, hc.b));
+                                hit |= channel(ui, "S", &mut s, 100.0, Color32::from_rgb(0x6b, 0x74, 0x8a));
+                                hit |= channel(ui, "V", &mut v, 100.0, Color32::from_rgb(0xa3, 0xa9, 0xb8));
+                                if hit {
+                                    self.set_color(Rgb::from_hsv(h, s / 100.0, v / 100.0));
+                                }
+                            }
+                        }
+
+                        ui.add_space(16.0);
+                        ui.label(RichText::new(tr("常用", "Presets")).size(11.0).color(MUTED));
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            for sw in SWATCHES {
+                                if swatch(ui, sw).clicked() {
+                                    self.set_color(Rgb::new(sw[0], sw[1], sw[2]));
+                                }
+                                ui.add_space(6.0);
+                            }
+                        });
+                    });
+                });
+
+                if moved {
+                    self.set_color(Rgb::from_hsv(self.hue, self.sat, self.val));
+                }
+            });
+
+        ui.add_space(16.0);
+        // --- modifiers -------------------------------------------------------
+        egui::Frame::NONE
+            .fill(card())
+            .corner_radius(CornerRadius::same(16))
+            .inner_margin(Margin::same(20))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(RichText::new(tr("调节", "Adjust")).size(13.0).color(TEXT2));
+                ui.add_space(12.0);
+
+                let mut tuned = false;
+                let mut sat_pct = self.sat_scale * 100.0;
+                let mut bright_pct = self.bright * 100.0;
+                let mut speed_pct = self.speed * 100.0;
+
+                // A firmware effect runs inside the controller: it never sees
+                // these values, so the controls are shown disabled rather than
+                // pretending to work.
+                let is_fw = matches!(self.pick, Pick::Fw(_));
+                ui.add_enabled_ui(!is_fw, |ui| {
+                    tuned |= channel_w(ui, tr("饱和", "Sat"), &mut sat_pct, 100.0, Color32::from_rgb(0x6b, 0x74, 0x8a), 30.0, false);
+                    tuned |= channel_w(ui, tr("明度", "Bright"), &mut bright_pct, 100.0, Color32::from_rgb(0xa3, 0xa9, 0xb8), 30.0, false);
+                    tuned |= channel_w(ui, tr("速度", "Speed"), &mut speed_pct, 400.0, Color32::from_rgb(0x5e, 0xa8, 0xff), 30.0, false);
+                });
+                if is_fw {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(tr("固件效果在控制器内运行，这三项对它不生效", "Firmware effects run on the controller; these do not apply"))
+                            .size(11.0)
+                            .color(MUTED),
+                    );
+                }
+
+                if tuned {
+                    self.sat_scale = (sat_pct / 100.0).clamp(0.0, 1.0);
+                    self.bright = (bright_pct / 100.0).clamp(0.0, 1.0);
+                    self.speed = (speed_pct / 100.0).clamp(0.1, 4.0);
+                    self.persist();
+                }
+            });
+
+        ui.add_space(12.0);
+
+        // --- frame rate ------------------------------------------------------
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(tr("帧率", "Frame rate")).size(12.0).color(MUTED));
+            ui.add_space(10.0);
+            if segmented(ui, "60", self.fps == 60) {
+                self.fps = 60;
+                self.persist();
+            }
+            ui.add_space(2.0);
+            if segmented(ui, "120", self.fps == 120) {
+                self.fps = 120;
+                self.persist();
+            }
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new(tr("实测上限约 130 fps", "measured ceiling ~130 fps"))
+                    .size(11.0)
+                    .color(MUTED),
+            );
+        });
+
+        ui.add_space(16.0);
+
+            });
+
+        ui.add_space(8.0);
+
+        // --- status ---------------------------------------------------------
+        let (rect, _) = ui.allocate_exact_size(
+            Vec2::new(ui.available_width(), 16.0),
+            Sense::hover(),
+        );
+        ui.painter().text(
+            egui::pos2(rect.left(), rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            self.report_line(),
+            FontId::monospace(11.0),
+            MUTED,
+        );
+        let right = match &self.link {
+            Link::Direct { .. } => format!("{} fps", self.fps),
+            Link::ConfigOnly(e) => format!("已写入设置 · {e}"),
+        };
+        ui.painter().text(
+            egui::pos2(rect.right(), rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            right,
+            FontId::proportional(11.0),
+            MUTED,
+        );
+    }
+}
+
+pub fn launch() -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1000.0, 760.0])
+            .with_min_inner_size([900.0, 640.0])
+            .with_icon(app_icon())
+            .with_title("aura-rs"),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "aura-rs",
+        options,
+        Box::new(|cc| Ok(Box::new(App::new(cc)))),
+    )
+}
+
+
+
+
+
+
+
+

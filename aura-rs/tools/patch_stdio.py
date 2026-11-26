@@ -1,0 +1,30 @@
+p = r"src\ffi.rs"
+s = open(p, encoding="utf-8", newline="").read().replace("\r\n", "\n")
+s = s.replace("""        .args(["/Query", "/TN", TASK_NAME])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)""",
+"""        .args(["/Query", "/TN", TASK_NAME])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)""", 1)
+s = s.replace("""    let ok = cmd
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    ok""",
+"""    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)""", 1)
+open(p, "w", encoding="utf-8", newline="\n").write(s)
+print("ok")
