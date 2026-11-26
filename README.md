@@ -1,5 +1,7 @@
 # Aura-rs
 
+![aura-rs](docs/banner.png)
+
 ASUS Aura 灯控的 Rust 重实现。直接跟主板上的 Aura HID 控制器
 （`USB\VID_0B05&PID_19AF`）通信，不依赖任何 ASUS 组件，也不需要
 `LightingService` 在运行。
