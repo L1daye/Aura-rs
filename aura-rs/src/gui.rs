@@ -397,6 +397,18 @@ struct App {
     remember_close: bool,
     board: String,
     theme_idx: usize,
+    /// Per-LED overrides laid over the animation: `Some` pins that LED to its
+    /// own colour, `None` lets the animation drive it. Pinning one LED never
+    /// stops the rest from animating.
+    perled: Vec<Option<Rgb>>,
+    /// Which LED the picker edits, if any.
+    sel_led: Option<usize>,
+    /// The frame drawn last, so the picker can start from the colour an
+    /// unpinned LED is showing right now instead of jumping to black.
+    last_frame: Vec<Rgb>,
+    /// When a colour last changed; the defaults file is written once the user
+    /// stops moving the picker instead of on every drag frame.
+    color_dirty: Option<Instant>,
     link: Link,
 }
 
@@ -434,6 +446,22 @@ impl App {
             Err(e) => Link::ConfigOnly(e),
         };
 
+        let leds = d.leds.unwrap_or(8).max(1);
+        // Overrides from the file. A `-` slot means "let the animation drive
+        // this one"; a stale count is tolerated, the rest just stays unpinned.
+        let mut perled: Vec<Option<Rgb>> = vec![None; leds];
+        if let Some(list) = d.perled.as_deref() {
+            for (i, part) in list.split(',').take(leds).enumerate() {
+                let part = part.trim();
+                if part.is_empty() || part == "-" {
+                    continue;
+                }
+                if let Some(c) = Rgb::parse(part) {
+                    perled[i] = Some(c);
+                }
+            }
+        }
+
         App {
             pick: initial,
             chan: Chan::Rgb,
@@ -444,7 +472,7 @@ impl App {
             sat: s,
             val: v,
             hex_buf: format!("{:02X}{:02X}{:02X}", color.r, color.g, color.b),
-            leds: d.leds.unwrap_or(8).max(1),
+            leds,
             zone_idx: d.zone.unwrap_or(2),
             start: Instant::now(),
             last_send: Instant::now() - Duration::from_secs(1),
@@ -472,6 +500,10 @@ impl App {
                 "BaseBoardProduct",
             )
             .unwrap_or_default(),
+            perled,
+            sel_led: None,
+            last_frame: Vec::new(),
+            color_dirty: None,
             link,
         }
     }
@@ -524,8 +556,24 @@ impl App {
     }
 
     fn frame_colors(&self) -> Vec<Rgb> {
-        self.anim()
-            .render(self.start.elapsed().as_secs_f32(), self.leds, self.mods())
+        let frame = self
+            .anim()
+            .render(self.start.elapsed().as_secs_f32(), self.leds, self.mods());
+        // An LED with its own colour keeps animating: the animation decides how
+        // bright that LED is at this instant, the LED's colour decides what
+        // light it is. Multiplying by the frame's peak channel leaves the motion
+        // (chase, breathing, wave) untouched and only swaps the hue.
+        frame
+            .iter()
+            .enumerate()
+            .map(|(i, a)| match self.perled.get(i).copied().flatten() {
+                Some(p) => {
+                    let v = a.r.max(a.g).max(a.b) as f32 / 255.0;
+                    p.scale(v)
+                }
+                None => *a,
+            })
+            .collect()
     }
 
     fn persist(&self) {
@@ -551,6 +599,17 @@ impl App {
             theme: Some(self.theme_idx),
             lang: Some(lang()),
             close_action: self.remembered_close.clone(),
+            perled: Some(
+                self.perled
+                    .iter()
+                    .take(self.leds)
+                    .map(|slot| match slot {
+                        Some(c) => format!("{:02x}{:02x}{:02x}", c.r, c.g, c.b),
+                        None => "-".to_string(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ),
         };
         let _ = config::save(&d);
     }
@@ -572,8 +631,19 @@ impl App {
         self.set_color(c);
     }
 
-    /// The colour the picker is editing.
+    /// The colour the picker is editing: the selected LED's own colour, or the
+    /// picker's own snapshot while that LED still follows the animation, or the
+    /// animation's primary/secondary colour.
+    ///
+    /// Never reads the live frame: `last_frame` changes 60 times a second, and
+    /// feeding that back into the sliders made them drift on their own.
     fn active_color(&self) -> Rgb {
+        if let Some(i) = self.sel_led {
+            if let Some(Some(c)) = self.perled.get(i) {
+                return *c;
+            }
+            return Rgb::from_hsv(self.hue, self.sat, self.val);
+        }
         if self.editing_alt {
             self.color2
         } else {
@@ -581,21 +651,86 @@ impl App {
         }
     }
 
+    /// What an LED is showing right now — only used to seed the picker once,
+    /// when that LED is selected.
+    fn colour_of_led(&self, i: usize) -> Rgb {
+        match self.perled.get(i).copied().flatten() {
+            Some(c) => c,
+            None => self.last_frame.get(i).copied().unwrap_or(self.color),
+        }
+    }
+
     fn store_color(&mut self, c: Rgb) {
+        if let Some(i) = self.sel_led {
+            if i < self.perled.len() {
+                // Editing the selected LED pins it; every other LED keeps
+                // following the animation.
+                self.perled[i] = Some(c);
+                self.color_dirty = Some(Instant::now());
+                return;
+            }
+        }
         if self.editing_alt {
             self.color2 = c;
         } else {
             self.color = c;
         }
+        self.color_dirty = Some(Instant::now());
     }
 
-    fn set_color(&mut self, c: Rgb) {
-        self.store_color(c);
+    /// Push a colour into the picker's hue/sat/val and the hex field, without
+    /// changing what that colour belongs to.
+    fn sync_picker(&mut self, c: Rgb) {
         let (h, s, v) = c.to_hsv();
         self.hue = h;
         self.sat = s;
         self.val = v;
         self.hex_buf = format!("{:02X}{:02X}{:02X}", c.r, c.g, c.b);
+    }
+
+    fn set_color(&mut self, c: Rgb) {
+        self.store_color(c);
+        self.sync_picker(c);
+    }
+
+    /// Put the selected LED back under the animation's control.
+    fn release_led(&mut self) {
+        if let Some(i) = self.sel_led {
+            if i < self.perled.len() {
+                self.perled[i] = None;
+                self.color_dirty = Some(Instant::now());
+                let c = self.colour_of_led(i);
+                self.sync_picker(c);
+            }
+        }
+    }
+
+    /// Release every LED at once.
+    fn release_all_leds(&mut self) {
+        if self.perled.iter().all(Option::is_none) {
+            return;
+        }
+        for slot in self.perled.iter_mut() {
+            *slot = None;
+        }
+        self.color_dirty = Some(Instant::now());
+        self.sync_picker(self.active_color());
+    }
+
+    fn select_led(&mut self, i: usize) {
+        // Clicking the selected LED again drops the selection, so a stray click
+        // cannot leave the picker pointed at an LED the user forgot about.
+        if self.sel_led == Some(i) {
+            self.sel_led = None;
+            let c = self.active_color();
+            self.sync_picker(c);
+            return;
+        }
+        // Snapshot the LED's colour once. From here the picker owns the value;
+        // it must not keep re-reading the animation.
+        let seed = self.colour_of_led(i);
+        self.sel_led = Some(i);
+        self.sync_picker(seed);
     }
 
     fn report_line(&self) -> String {
@@ -790,12 +925,24 @@ fn hue_rail(ui: &mut egui::Ui, hue: &mut f32) -> bool {
 }
 
 /// The LEDs plus their index ticks — the signature detail.
-fn led_strip(ui: &mut egui::Ui, frame: &[Rgb]) {
+///
+/// With `editable` the strip becomes hit-testable: a click on (or near) a bulb
+/// reports that bulb's index, which is how per-LED editing picks its target.
+/// `pinned` marks the bulbs that hold their own colour; their index tick turns
+/// accent so the override is visible without changing the bulb itself.
+fn led_strip(
+    ui: &mut egui::Ui,
+    frame: &[Rgb],
+    selected: Option<usize>,
+    pinned: &[bool],
+    editable: bool,
+) -> Option<usize> {
     let n = frame.len().clamp(1, 24);
     let d = 36.0;
     let gap = 18.0;
     let total = n as f32 * d + (n - 1) as f32 * gap;
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 72.0), Sense::hover());
+    let sense = if editable { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 72.0), sense);
     let x0 = rect.left() + ((rect.width() - total) / 2.0).max(0.0);
     let cy = rect.top() + d / 2.0 + 4.0;
 
@@ -804,19 +951,43 @@ fn led_strip(ui: &mut egui::Ui, frame: &[Rgb]) {
         let center = egui::pos2(x, cy);
         let col = Color32::from_rgb(c.r, c.g, c.b);
         ui.painter().circle_filled(center, d / 2.0, col);
-        ui.painter().circle_stroke(
-            center,
-            d / 2.0,
-            Stroke::new(1.0, Color32::from_white_alpha(30)),
-        );
+        let ring = if selected == Some(i) {
+            Stroke::new(2.0, accent())
+        } else if pinned.get(i).copied().unwrap_or(false) {
+            Stroke::new(1.0, accent().gamma_multiply(0.55))
+        } else if editable && resp.hovered() && ui.rect_contains_pointer(rect) {
+            Stroke::new(1.0, Color32::from_white_alpha(70))
+        } else {
+            Stroke::new(1.0, Color32::from_white_alpha(30))
+        };
+        ui.painter().circle_stroke(center, d / 2.0, ring);
+        let tick = if selected == Some(i) {
+            accent()
+        } else if pinned.get(i).copied().unwrap_or(false) {
+            accent().gamma_multiply(0.75)
+        } else {
+            MUTED
+        };
         ui.painter().text(
             egui::pos2(x, cy + d / 2.0 + 14.0),
             egui::Align2::CENTER_CENTER,
             format!("{i}"),
             FontId::monospace(10.0),
-            MUTED,
+            tick,
         );
     }
+
+    if editable && resp.clicked() {
+        if let Some(p) = resp.interact_pointer_pos() {
+            for i in 0..n {
+                let x = x0 + i as f32 * (d + gap) + d / 2.0;
+                if (p - egui::pos2(x, cy)).length() <= d / 2.0 + 6.0 {
+                    return Some(i);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn section_label(ui: &mut egui::Ui, text: &str) {
@@ -1131,6 +1302,16 @@ impl eframe::App for App {
         if QUIT_REQUEST.swap(false, std::sync::atomic::Ordering::Relaxed) {
             self.allow_close = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+
+        // A colour edit reaches the defaults file 400 ms after the last change:
+        // the picker fires one change per pixel, and a write per frame would
+        // thrash the disk for no benefit.
+        if let Some(t) = self.color_dirty {
+            if t.elapsed() >= Duration::from_millis(400) {
+                self.color_dirty = None;
+                self.persist();
+            }
         }
 
         // Closing hides to the tray unless the user picked "close" in the prompt.
@@ -1523,7 +1704,6 @@ impl App {
             .auto_shrink([false, false])
             .show(ui, |ui| {
         ui.spacing_mut().item_spacing = Vec2::ZERO;
-        let frame = self.frame_colors();
 
         // --- top bar: language switch ----------------------------------------
         ui.horizontal(|ui| {
@@ -1549,6 +1729,15 @@ impl App {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(tr("预览", "Preview")).size(13.0).color(TEXT2));
+                    if self.perled.iter().any(Option::is_some) {
+                        ui.add_space(12.0);
+                        if ui
+                            .link(RichText::new(tr("全部用动画色", "All: animation colours")).size(11.0))
+                            .clicked()
+                        {
+                            self.release_all_leds();
+                        }
+                    }
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
                             RichText::new(if lang() == 1 {
@@ -1562,11 +1751,44 @@ impl App {
                     });
                 });
                 ui.add_space(12.0);
-                led_strip(ui, &frame);
+                let frame = self.frame_colors();
+                // A firmware effect owns the channel itself, so a click cannot be
+                // honoured there — the strip stays a read-only preview.
+                let editable = !matches!(self.pick, Pick::Fw(_));
+                let pinned: Vec<bool> = self.perled.iter().map(Option::is_some).collect();
+                self.last_frame = frame.clone();
+                if let Some(i) = led_strip(ui, &frame, self.sel_led, &pinned, editable) {
+                    self.select_led(i);
+                }
+                if editable {
+                    ui.add_space(6.0);
+                    let hint = match self.sel_led {
+                        Some(i) if pinned.get(i).copied().unwrap_or(false) => {
+                            if lang() == 1 {
+                                format!("LED {i} lights in its own colour; the animation still drives it")
+                            } else {
+                                format!("第 {i} 颗用自己的颜色跑动画，其余按主色")
+                            }
+                        }
+                        Some(i) => {
+                            if lang() == 1 {
+                                format!("LED {i} selected — pick a colour and it starts using it")
+                            } else {
+                                format!("已选中第 {i} 颗，改颜色后它就用这个颜色跑动画")
+                            }
+                        }
+                        None => tr(
+                            "点任意一颗换它的颜色，动画照旧",
+                            "Click a LED to give it its own colour; the animation keeps running",
+                        )
+                        .to_string(),
+                    };
+                    ui.label(RichText::new(hint).size(11.0).color(MUTED));
+                }
                 if matches!(self.pick, Pick::Fw(_)) {
                     ui.add_space(8.0);
                     ui.label(
-                        RichText::new(tr("由控制器固件执行，上图为近似预览", "Runs in the controller; preview is approximate"))
+                        RichText::new(tr("由控制器固件执行，上图为近似预览，不能逐颗调色", "Runs in the controller — approximate preview, no per-LED edit"))
                             .size(11.0)
                             .color(MUTED),
                     );
@@ -1584,7 +1806,23 @@ impl App {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(tr("颜色", "Colour")).size(13.0).color(TEXT2));
-                    if self.two_color() {
+                    if let Some(i) = self.sel_led {
+                        ui.add_space(12.0);
+                        ui.label(
+                            RichText::new(format!("{} {}", tr("灯珠", "LED"), i))
+                                .size(12.0)
+                                .color(accent()),
+                        );
+                        if self.perled.get(i).copied().flatten().is_some() {
+                            ui.add_space(10.0);
+                            if ui
+                                .link(RichText::new(tr("用动画色", "Use animation colour")).size(11.0))
+                                .clicked()
+                            {
+                                self.release_led();
+                            }
+                        }
+                    } else if self.two_color() {
                         ui.add_space(12.0);
                         if segmented(ui, tr("主色", "Primary"), !self.editing_alt) {
                             self.select_alt(false);
@@ -1594,7 +1832,7 @@ impl App {
                             self.select_alt(true);
                         }
                     }
-                    if !self.uses_color() {
+                    if self.sel_led.is_none() && !self.uses_color() {
                         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                             ui.label(
                                 RichText::new(tr("该灯效自带配色，基础色不参与", "This effect brings its own colours"))
@@ -1641,7 +1879,10 @@ impl App {
                                 if edit.changed() {
                                     if let Some(c) = Rgb::parse(&self.hex_buf) {
                                         let (h, s, v) = c.to_hsv();
-                                        self.color = c;
+                                        // Route through store_color so the hex
+                                        // field edits the LED (or the secondary
+                                        // colour) instead of always the primary.
+                                        self.store_color(c);
                                         self.hue = h;
                                         self.sat = s;
                                         self.val = v;
@@ -1666,10 +1907,14 @@ impl App {
 
                         match self.chan {
                             Chan::Rgb => {
+                                // Read the colour the picker is actually pointed
+                                // at: an LED in per-LED mode, the secondary
+                                // colour on that tab, the primary otherwise.
+                                let base = self.active_color();
                                 let (mut r, mut g, mut b) = (
-                                    self.color.r as f32,
-                                    self.color.g as f32,
-                                    self.color.b as f32,
+                                    base.r as f32,
+                                    base.g as f32,
+                                    base.b as f32,
                                 );
                                 let mut hit = false;
                                 hit |= channel(ui, "R", &mut r, 255.0, Color32::from_rgb(0xd0, 0x4a, 0x4a));

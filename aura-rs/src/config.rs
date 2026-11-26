@@ -42,6 +42,9 @@ pub struct Defaults {
     pub lang: Option<u8>,
     /// "tray" or "close": the remembered answer to the close prompt.
     pub close_action: Option<String>,
+    /// Per-LED overrides: `rrggbb` pins that LED, `-` lets the animation drive
+    /// it. One slot per LED, in strip order.
+    pub perled: Option<String>,
 }
 
 impl Defaults {
@@ -75,6 +78,7 @@ pub fn load() -> Defaults {
                 "fps" => d.fps = val.parse().ok(),
                 "lang" => d.lang = val.parse().ok(),
                 "close_action" if !val.is_empty() => d.close_action = Some(val.to_string()),
+                "perled" if !val.is_empty() => d.perled = Some(val.to_string()),
                 _ => {}
             }
         }
@@ -96,11 +100,12 @@ pub fn save(d: &Defaults) -> Result<PathBuf, String> {
         d.speed.map(|v| format!("{v:.2}")).unwrap_or_default()
     );
     let text = format!(
-        "{text}theme={}\nfps={}\nlang={}\nclose_action={}\n",
+        "{text}theme={}\nfps={}\nlang={}\nclose_action={}\nperled={}\n",
         d.theme.map(|v| v.to_string()).unwrap_or_default(),
         d.fps.map(|v| v.to_string()).unwrap_or_default(),
         d.lang.map(|v| v.to_string()).unwrap_or_default(),
-        d.close_action.clone().unwrap_or_default()
+        d.close_action.clone().unwrap_or_default(),
+        d.perled.clone().unwrap_or_default()
     );
     let mut last = String::from("no candidate path");
     for path in candidates() {
