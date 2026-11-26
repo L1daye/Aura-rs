@@ -22,5 +22,5 @@ Thumbs.db
 desktop.ini
 
 # Release artifact
-/aura-rs-0.1.0-win64.zip
+/aura-rs-*.zip
 

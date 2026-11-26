@@ -1,7 +1,7 @@
 {
   "version": 1,
   "created_at": "2026-11-26T12:31:57Z",
-  "updated_at": "2026-11-26T15:45:07Z",
+  "updated_at": "2026-11-26T16:48:37Z",
   "files": {
     ".gitattributes": {
       "role": "index",
@@ -11,9 +11,9 @@
     },
     ".gitignore": {
       "role": "index",
-      "sha256": "3756960f4e50d9fb499fd7bcfcb4f1f0b1cb3103021a61140f381196c628a9db",
-      "size": 388,
-      "normalized_sha256": "00d401ae829e426e252736fae461ca49dfc1958c420970bfe5abed4633ac4d8a"
+      "sha256": "44be7410e9d975758a5a5bdcebd4d9eab9f205348541ba5d5f2d4ef15ac07b6a",
+      "size": 377,
+      "normalized_sha256": "44be7410e9d975758a5a5bdcebd4d9eab9f205348541ba5d5f2d4ef15ac07b6a"
     },
     "AGENTS.md": {
       "role": "index",
@@ -35,9 +35,9 @@
     },
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "dacd5f45d8876aa70d2e397141f2a4c9fd103ffdb1f21a946e3ad30278a334a5",
-      "size": 10441,
-      "normalized_sha256": "dacd5f45d8876aa70d2e397141f2a4c9fd103ffdb1f21a946e3ad30278a334a5"
+      "sha256": "013a9896e0fab307b71ad514a8d778842217b603f38c893c5d108cd6f59f2365",
+      "size": 11140,
+      "normalized_sha256": "013a9896e0fab307b71ad514a8d778842217b603f38c893c5d108cd6f59f2365"
     },
     "aoci.meta.txt": {
       "role": "index",
@@ -70,15 +70,15 @@
     },
     "aura-rs/Cargo.lock": {
       "role": "observe",
-      "sha256": "be28198fd27c24b8b7b86a06cf922206e8ef4c1f091c8bf3decf0c8e1604b45e",
+      "sha256": "f0f3cb6da5148edfc439d16585c3126d009b98ab8b20a779890513ec8e81c5bc",
       "size": 125141,
-      "normalized_sha256": "be28198fd27c24b8b7b86a06cf922206e8ef4c1f091c8bf3decf0c8e1604b45e"
+      "normalized_sha256": "f0f3cb6da5148edfc439d16585c3126d009b98ab8b20a779890513ec8e81c5bc"
     },
     "aura-rs/Cargo.toml": {
       "role": "index",
-      "sha256": "1d83818410d456f81d326bc55db338ec64a5d0dacf7b3c8fc736e628c73984cf",
+      "sha256": "1efbc732eb710b77a1b3157934fb225037b86f05f4e21ca2c4539433af99ef13",
       "size": 483,
-      "normalized_sha256": "1d83818410d456f81d326bc55db338ec64a5d0dacf7b3c8fc736e628c73984cf"
+      "normalized_sha256": "1efbc732eb710b77a1b3157934fb225037b86f05f4e21ca2c4539433af99ef13"
     },
     "aura-rs/README.md": {
       "role": "index",
@@ -88,9 +88,9 @@
     },
     "aura-rs/assets/app.rc": {
       "role": "index",
-      "sha256": "20270b63e9974c596d740aa9c15f260dfae41f70b62ff8c97c353cf9fe2a27c4",
-      "size": 574,
-      "normalized_sha256": "cd02c67bdb2e741aeead13e71da0e8f61ba0e9ca2cfb9a9828c8ffc5fdfaaa24"
+      "sha256": "605aaba06ae8deacd36f7fa40c6ca28e27195ec011524f66e9fa6fbe7eb15896",
+      "size": 573,
+      "normalized_sha256": "605aaba06ae8deacd36f7fa40c6ca28e27195ec011524f66e9fa6fbe7eb15896"
     },
     "aura-rs/assets/icon.ico": {
       "role": "index",
@@ -145,9 +145,9 @@
     },
     "aura-rs/src/config.rs": {
       "role": "index",
-      "sha256": "bc9241370e55d24c35596bff4cb75adbaedd7e427a15b19420b5c0c3c47377a4",
-      "size": 4211,
-      "normalized_sha256": "bc9241370e55d24c35596bff4cb75adbaedd7e427a15b19420b5c0c3c47377a4"
+      "sha256": "33de06f7a18cd72b07beb7e3bd39f93f7933b2907293b11d1ed55d1f53444ec2",
+      "size": 4507,
+      "normalized_sha256": "33de06f7a18cd72b07beb7e3bd39f93f7933b2907293b11d1ed55d1f53444ec2"
     },
     "aura-rs/src/device.rs": {
       "role": "index",
@@ -169,9 +169,9 @@
     },
     "aura-rs/src/gui.rs": {
       "role": "index",
-      "sha256": "fe15178f421a705af46a90eb79a61e7e83cc57399a36b347c91f4291bdc2df20",
-      "size": 67166,
-      "normalized_sha256": "fe15178f421a705af46a90eb79a61e7e83cc57399a36b347c91f4291bdc2df20"
+      "sha256": "9da035837d8937565bfdd264af754826f9b1e35631b72ead59c00d44852eecbe",
+      "size": 77837,
+      "normalized_sha256": "9da035837d8937565bfdd264af754826f9b1e35631b72ead59c00d44852eecbe"
     },
     "aura-rs/src/hid.rs": {
       "role": "index",
