@@ -8,7 +8,7 @@ README.md[SG8S]: F:Project front page: positioning, a runtime-cost table, four U
 REPORT.md[SA8M]: F:逆向总报告：五层架构、HID 报文族、分区与灯带长度实测、排除项 | R:code:aura-rs/src/proto.rs | A:- | S:能力表通道数不等于实际布线，灯带长度必须 walk 实测
 
 ===/<repository>/aura-rs/src/===
-audio.rs[IH7M]: F:WASAPI loopback 采集指定端点，Hann 加窗后做 512 段 Goertzel，并在采集线程里做 SuperFlux 起音检测 | R:code:aura-rs/src/music.rs | A:start, stop, current, band_hz, band_index_of, set_sensitivity | S:loopback 要用 Render 设备上的 client 却以 Direction::Capture 初始化；分析窗先乘 Hann 窗；起音在采集线程的窗率上算，界面只读 onset_seq 自增；ODF 需 log 压缩+对前一帧做频率方向最大值滤波；分析要每个窗都做，跳窗就是直接加 21 ms 起音延迟；门限 = 均值×倍数 + 地板，两个参数各走原子量
+audio.rs[IH7M]: F:WASAPI loopback 采集指定端点，Hann 加窗后做 512 段 Goertzel，并在采集线程里做 SuperFlux 起音检测 | R:code:aura-rs/src/music.rs | A:start, stop, current, band_hz, band_index_of, set_sensitivity | S:loopback 要用 Render 设备上的 client 却以 Direction::Capture 初始化；分析窗先乘 Hann 窗；起音在采集线程的窗率上算，界面只读 onset_seq；分析要每两个窗才做，改成一窗一次会把 ODF 量级削半、门限跟着塌；门限 = max(均值×倍数+地板, 最近峰值×0.35)，地板最低仍保留 0.10，因为回环自身有底噪
 cli.rs[EB8L]: F:命令行入口、守护进程与常驻的后台推帧线程 | R:code:aura-rs/src/device.rs, code:aura-rs/src/config.rs, code:aura-rs/src/music.rs | A:entry, run_daemon, say, start_stream, set_stream_enabled | S:固件效果用 fw: 前缀、音乐用 music: 前缀；控制器允许多个句柄，推帧线程启动时就开着设备待命，隐藏时只翻开关，释放重开会造成数秒空档与闪白；重读计时器必须启动即过期，否则前两秒在发黑帧；平滑用实测帧间隔而不是固定 1/fps
 config.rs[PD6S]: F:GUI/CLI/守护进程共用的 key=value 默认值与落盘，含逐颗灯珠、音乐端点、频谱面板、极光配色与自定义色板 | R:code:aura-rs/src/gui.rs | A:Defaults, load, save | S:查找顺序 AURA_CONFIG→LOCALAPPDATA→exe 目录→cwd，命中第一个存在的就立刻返回；save 只写第一个可写路径；spectrum 在本层是不透明字符串，编码由 gui 的 persist 决定；键集 18 个，新增键必须同时改 load 与 save 两处 format! 以及 gui 的 persist，漏一处静默丢值
 device.rs[DH9M]: F:控制器模型：握手、能力表推导分区、直连/效果/提交命令发射、HSV 工具 | R:code:aura-rs/src/proto.rs, code:aura-rs/src/hid.rs | A:AuraController, Zone, Rgb | S:直连模式每个通道只握手一次，逐帧重发 0x35 会频闪；固件效果的通道掩码恒为 1，跟着灯珠数放大反而让常亮/呼吸失效
@@ -18,7 +18,7 @@ gui.rs[AU8L]: F:egui 控制台：两页式导航、预览条、512 段频率面�
 hid.rs[IH8M]: F:HID 设备枚举与 65 字节报告读写 | R:code:aura-rs/src/ffi.rs | A:HidDevice, enumerate | S:SP_DEVICE_INTERFACE_DETAIL_DATA_W 的 cbSize 在 64 位是 8、32 位是 6；路径从结构体偏移 4 开始
 lib.rs[LG6T]: F:库入口：把九个模块暴露给 bin 与测试 | R:code:aura-rs/src/cli.rs, code:aura-rs/src/gui.rs | A:- | S:只做模块声明，不放逻辑；新增的源文件必须在这里登记，否则不会被编译
 main.rs[EG7S]: F:单 exe 三模式：无参数开界面，--tray 隐藏窗口只留托盘，其余参数走命令行 | R:code:aura-rs/src/gui.rs, code:aura-rs/src/cli.rs | A:main, hide_console, free_console_if_owned, already_running, claim_stream_owner | S:hide_console 与 free_console_if_owned 都只在进程独占控制台时生效(GetConsoleProcessList)，否则会把用户的终端一起弄掉；界面与 daemon 必须调 free_console，否则 conhost 白占 27 MB；界面分支必须在 launch 前 start_stream，线程先开设备才能无间断接管
-music.rs[KH6S]: F:把采集结果渲染成灯帧：电平、频谱、脉冲、律动；音量打底、起音可叠加、平滑可调 | R:code:aura-rs/src/audio.rs, code:aura-rs/src/device.rs | A:render, names, index_of, React, Smoother | S:本层不算起音也不管阈值，只监听 snapshot 的 onset_seq 自增，并把冷却期当去重；冷却期必须恒大于衰减，否则脉冲顶满只闪烁；阈值参数在 audio 层，界面直接写原子量，不经过本层
+music.rs[KH6S]: F:把采集结果渲染成灯帧：电平、频谱、脉冲、律动；音量打底、起音按强度叠加 | R:code:aura-rs/src/audio.rs, code:aura-rs/src/device.rs | A:render, names, index_of, React, Smoother | S:脉冲必须按这一击超出多少成比例（0.30–1.0），固定 1.0 会让每一击都顶到满白，看上去就是规律闪烁；叠加量封顶 55%；电平低于 0.03 不触发，否则回环底噪会在停播后继续点亮灯带
 proto.rs[DN8M]: F:Aura HID 报文层：65 字节帧、命令码、能力表解析、固件效果枚举 | R:code:aura-rs/src/device.rs | A:Report, ConfigTable, Effect | S:0xEC 是报告 ID；提交是 EC 3F 55；能力表 0x02 是 ARGB 通道数、0x1B 是板载灯数、0x1D 是 RGB 接口数
 
 ===/<repository>/aura-rs/.cargo/===
