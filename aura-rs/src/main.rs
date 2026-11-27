@@ -11,6 +11,7 @@ fn main() {
     let tray_start = args.first().map(|a| a.as_str()) == Some("--tray");
     if args.is_empty() || tray_start {
         hide_console();
+        free_console_if_owned();
         if tray_start {
             aura_rs::gui::START_HIDDEN.store(true, std::sync::atomic::Ordering::Relaxed);
         }
@@ -37,6 +38,7 @@ fn main() {
     // shell and hide_console() leaves it alone.
     if args.first().map(|a| a.as_str()) == Some("daemon") {
         hide_console();
+        free_console_if_owned();
         // Tells a later GUI that this process already drives the LEDs.
         aura_rs::ffi::claim_stream_owner();
     }
@@ -76,9 +78,32 @@ fn hide_console() {
     }
 }
 
+/// Drop the console process entirely once nothing needs it.
+///
+/// Hiding the window leaves conhost running with about 27 MB; freeing the
+/// console lets Windows retire it. Only done when this process owns the
+/// console — started from a terminal it belongs to the shell.
+#[cfg(windows)]
+fn free_console_if_owned() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+        fn FreeConsole() -> i32;
+    }
+    unsafe {
+        let mut list = [0u32; 4];
+        let attached = GetConsoleProcessList(list.as_mut_ptr(), list.len() as u32);
+        if attached <= 1 {
+            FreeConsole();
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn free_console_if_owned() {}
+
 #[cfg(not(windows))]
 fn hide_console() {}
-
 
 /// Named mutex so a second double-click cannot start a second streaming loop.
 #[cfg(windows)]

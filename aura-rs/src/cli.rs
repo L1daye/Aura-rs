@@ -485,7 +485,12 @@ fn run(cli: Cli) -> Result<(), String> {
 /// The daemon runs with no window at logon, so the file is the only way to tell
 /// afterwards whether it started, found the controller, or died.
 fn say(msg: &str) {
-    println!("{msg}");
+    // stdout can be gone: GUI and daemon modes free the console, and a failed
+    // print must not take the streaming loop down with it.
+    {
+        use std::io::Write;
+        let _ = writeln!(std::io::stdout(), "{msg}");
+    }
     // Under the boot task this runs as SYSTEM, whose LOCALAPPDATA is the system
     // profile. Follow the explicit config path instead so the log lands next to
     // the file the user actually edits.
