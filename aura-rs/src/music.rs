@@ -132,7 +132,12 @@ impl Smoother {
         if snap.onset_seq != self.last_seq {
             self.last_seq = snap.onset_seq;
             if react.kick && self.cooldown <= 0.0 {
-                self.pulse = 1.0;
+                // Scale by how far the onset cleared the gate. Jumping every hit
+                // to full brightness reads as a regular blink rather than as
+                // the music; a hit just past the gate should barely show.
+                let over = if snap.gate > 1e-4 { snap.odf / snap.gate } else { 1.0 };
+                let t = ((over - 1.0) / 1.5).clamp(0.0, 1.0);
+                self.pulse = 0.30 + 0.70 * t;
                 self.cooldown = react.kick_gap();
             }
         }
@@ -143,7 +148,7 @@ impl Smoother {
     /// when the user asked for it.
     pub fn level_for(&self, react: React) -> f32 {
         if react.kick {
-            (self.level + self.pulse * 0.90).min(1.0)
+            (self.level + self.pulse * 0.55).min(1.0)
         } else {
             self.level
         }
