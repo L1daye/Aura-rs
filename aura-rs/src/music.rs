@@ -129,7 +129,7 @@ impl Smoother {
         // see the same analysis window several times and either miss hits or
         // count one hit per frame.
         self.cooldown = (self.cooldown - dt).max(0.0);
-        if snap.onset_seq != self.last_seq {
+        if snap.onset_seq != self.last_seq && snap.level > 0.03 {
             self.last_seq = snap.onset_seq;
             if react.kick && self.cooldown <= 0.0 {
                 // Scale by how far the onset cleared the gate. Jumping every hit

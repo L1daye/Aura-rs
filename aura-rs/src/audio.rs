@@ -343,7 +343,10 @@ fn capture_loop() -> Result<(), String> {
             // Never let the absolute part reach zero: with no floor the gate is
             // pure mean*factor, and any collapse in the onset scale lets noise
             // fire the strip.
-            let delta = 0.20 - sensitivity_floor() * 0.16;
+            // Even at the most sensitive setting the gate keeps an absolute
+            // floor: the loopback has a noise floor of its own, and without this
+            // silent passages fire the strip on it.
+            let delta = 0.20 - sensitivity_floor() * 0.10;
             odf_peak = (odf_peak * 0.985).max(odf);
             let gate = (mean * factor + delta).max(odf_peak * 0.35);
             let above = odf > gate;
