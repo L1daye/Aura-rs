@@ -1,7 +1,7 @@
 {
   "version": 1,
   "created_at": "2026-11-26T12:31:57Z",
-  "updated_at": "2026-11-27T15:49:02Z",
+  "updated_at": "2026-11-27T16:06:57Z",
   "files": {
     ".gitattributes": {
       "role": "index",
@@ -35,9 +35,9 @@
     },
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "8cafafd215244d6d0ce47035f69848f8235dbc1a1db68f4315fc10299b44c745",
-      "size": 13388,
-      "normalized_sha256": "8cafafd215244d6d0ce47035f69848f8235dbc1a1db68f4315fc10299b44c745"
+      "sha256": "18ee9998b275cf731a27daad1960e9f90c7ec8b7bc20e7f18aab6f0550a68273",
+      "size": 13389,
+      "normalized_sha256": "18ee9998b275cf731a27daad1960e9f90c7ec8b7bc20e7f18aab6f0550a68273"
     },
     "aoci.meta.txt": {
       "role": "index",
@@ -139,15 +139,15 @@
     },
     "aura-rs/src/audio.rs": {
       "role": "index",
-      "sha256": "7a8a62c7aecb3f1202870a1118fd7d924eb2c82cb790cf4d4568530c2b5252b2",
-      "size": 16223,
-      "normalized_sha256": "c23a1248f9a483c7e437d30808cfcbaf2693e5a8230bf11d591a969ed54f503d"
+      "sha256": "e405d526479e4999b4220ec8e9d0c763c4969d3ea273713b6d3b3a21afa3be41",
+      "size": 16376,
+      "normalized_sha256": "08224f0de0ebb3db8a3abc79fbb790e315e0116754930cbce045c010bbddfc15"
     },
     "aura-rs/src/cli.rs": {
       "role": "index",
-      "sha256": "165cdd44d5bb5b69a317b793c7105adf433f6fd971ea9c99abf4d61846343e73",
-      "size": 28414,
-      "normalized_sha256": "165cdd44d5bb5b69a317b793c7105adf433f6fd971ea9c99abf4d61846343e73"
+      "sha256": "539a9e7bce2f08f3e8c500caf43e378842a5ac94f7a4f0b6613fa8533c55b2f6",
+      "size": 28660,
+      "normalized_sha256": "539a9e7bce2f08f3e8c500caf43e378842a5ac94f7a4f0b6613fa8533c55b2f6"
     },
     "aura-rs/src/config.rs": {
       "role": "index",
@@ -175,9 +175,9 @@
     },
     "aura-rs/src/gui.rs": {
       "role": "index",
-      "sha256": "afdca9ff7f251f927f7833ce793c34a4f9fc564e758f54e6d165b1b59f4f46e6",
-      "size": 109094,
-      "normalized_sha256": "afdca9ff7f251f927f7833ce793c34a4f9fc564e758f54e6d165b1b59f4f46e6"
+      "sha256": "259f6f6cd1edc38a9302f757df8ebca5b79d6296c09708ec0d54e3ea38622aaa",
+      "size": 109443,
+      "normalized_sha256": "259f6f6cd1edc38a9302f757df8ebca5b79d6296c09708ec0d54e3ea38622aaa"
     },
     "aura-rs/src/hid.rs": {
       "role": "index",

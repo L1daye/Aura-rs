@@ -20,9 +20,10 @@ use wasapi::{
 pub const BANDS: usize = 512;
 /// Analyse every second window: 24 Hz is plenty for lighting and halves the
 /// Goertzel cost.
-// One analysis per window: the hop is the onset latency, and at 512 bands the
-// cost is small enough that skipping windows only added ~21 ms of delay.
-const ANALYSE_EVERY: u32 = 1;
+// Analyse every second window. Measuring every window halves the frame-to-frame
+// difference, which collapses the onset-function scale and with it the gate —
+// that made the strip fire on noise. The extra ~21 ms of latency is the price.
+const ANALYSE_EVERY: u32 = 2;
 /// Centre frequency of each band, log-spaced 40 Hz .. 12 kHz.
 pub fn band_hz(i: usize) -> f32 {
     let n = (BANDS - 1) as f32;
@@ -266,6 +267,9 @@ fn capture_loop() -> Result<(), String> {
     let mut prev_log = [0.0f32; BANDS];
     let mut odf_hist: VecDeque<f32> = VecDeque::with_capacity(64);
     let mut was_above = false;
+    // Decaying peak of the onset function: the gate must stay a meaningful
+    // fraction of a real hit, or a collapsed scale lets noise fire the strip.
+    let mut odf_peak = 0.0f32;
     let mut onset_seq: u64 = 0;
     let mut floor = 0.0f32;
 
@@ -336,8 +340,12 @@ fn capture_loop() -> Result<(), String> {
             }
             let mean = odf_hist.iter().sum::<f32>() / odf_hist.len() as f32;
             let factor = 3.0 - sensitivity_ratio() * 1.9;
-            let delta = 0.20 - sensitivity_floor() * 0.20;
-            let gate = mean * factor + delta;
+            // Never let the absolute part reach zero: with no floor the gate is
+            // pure mean*factor, and any collapse in the onset scale lets noise
+            // fire the strip.
+            let delta = 0.20 - sensitivity_floor() * 0.16;
+            odf_peak = (odf_peak * 0.985).max(odf);
+            let gate = (mean * factor + delta).max(odf_peak * 0.35);
             let above = odf > gate;
             if above && !was_above {
                 onset_seq = onset_seq.wrapping_add(1);
