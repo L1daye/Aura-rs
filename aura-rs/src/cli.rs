@@ -517,32 +517,29 @@ fn say(msg: &str) {
     }
 }
 
-/// Set to stop the in-process stream thread the GUI starts while hidden.
 use std::sync::atomic::{AtomicBool, Ordering};
 
-static STREAM_STOP: AtomicBool = AtomicBool::new(false);
-/// True while that thread is alive.
+/// Gate for the in-process stream thread: false while the window is drawing.
+static STREAM_ENABLED: AtomicBool = AtomicBool::new(false);
+/// True once that thread has been spawned.
 static STREAM_THREAD: AtomicBool = AtomicBool::new(false);
 
-/// Drive the strip from a background thread, reusing the daemon loop.
-///
-/// The GUI cannot do this itself: Windows stops repainting a hidden or
-/// minimised window, which dropped the strip to about 9 frames a second.
-pub fn start_stream(fps: u64) {
+/// Start the background streamer. It opens the controller immediately and then
+/// idles until enabled, so taking over costs one frame instead of a device open.
+pub fn start_stream() {
+    let fps = load_defaults().fps.unwrap_or(60);
     if STREAM_THREAD.swap(true, Ordering::SeqCst) {
         return;
     }
-    STREAM_STOP.store(false, Ordering::SeqCst);
     std::thread::spawn(move || {
         let _ = run_daemon(fps);
         STREAM_THREAD.store(false, Ordering::SeqCst);
     });
 }
 
-pub fn stop_stream() {
-    STREAM_STOP.store(true, Ordering::SeqCst);
+pub fn set_stream_enabled(on: bool) {
+    STREAM_ENABLED.store(on, Ordering::SeqCst);
 }
-
 fn run_daemon(fps: u64) -> Result<(), String> {
     say(&format!("daemon starting (fps={fps})"));
     unsafe { ffi::timeBeginPeriod(1) };
@@ -568,9 +565,6 @@ fn run_daemon(fps: u64) -> Result<(), String> {
     let mut waiting_logged = false;
 
     loop {
-        if STREAM_STOP.load(Ordering::SeqCst) {
-            return Ok(());
-        }
         // Pick up configuration changes without a restart.
         if reload_at.elapsed() >= Duration::from_secs(2) {
             reload_at = Instant::now();
@@ -683,6 +677,15 @@ fn run_daemon(fps: u64) -> Result<(), String> {
         // instead of painting black over a working strip.
         if music_mode.is_some() && !crate::audio::current().live {
             std::thread::sleep(Duration::from_millis(200));
+            continue;
+        }
+
+        // Another process can write the same device, but only one of us should.
+        // The GUI keeps the strip while it is drawing; this thread takes over the
+        // moment the window stops being repainted. The device stays open either
+        // way, so taking over costs one frame instead of a device open.
+        if !STREAM_ENABLED.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(4));
             continue;
         }
 

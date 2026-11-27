@@ -26,6 +26,8 @@ fn main() {
             }
             return;
         }
+        // The strip is driven from here once the window stops being repainted.
+        aura_rs::cli::start_stream();
         if let Err(e) = aura_rs::gui::launch() {
             // Nothing to write to once the console is hidden.
             let _ = e;

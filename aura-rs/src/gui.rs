@@ -1793,35 +1793,27 @@ impl eframe::App for App {
         }
 
         // A hidden or minimised window gets no repaints on Windows, so the strip
-        // is handed to a background thread while we are out of sight.
+        // is handed to the background thread while we are out of sight. It holds
+        // its own handle from startup, so taking over costs a frame, not a
+        // device open — that gap used to flash the strip to its default state.
         {
             let minimised = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
             let hidden = minimised || self.tray_hidden;
             if hidden != self.stream_hidden {
-                self.stream_hidden = hidden;
                 if hidden {
-                    self.link = Link::ConfigOnly(SHARED_STREAM.to_string());
-                    crate::cli::start_stream(self.fps as u64);
+                    self.stream_hidden = true;
+                    crate::cli::set_stream_enabled(true);
                 } else {
-                    crate::cli::stop_stream();
-                    self.reopen_at = Instant::now();
-                }
-            }
-            // Taking the controller back needs the other thread to have let go.
-            if !self.stream_hidden
-                && matches!(self.link, Link::ConfigOnly(_))
-                && self.reopen_at.elapsed() >= Duration::from_millis(600)
-            {
-                self.reopen_at = Instant::now();
-                if let Ok((ctl, _, direct_ch)) = open_controller(self.zone_idx) {
-                    self.link = Link::Direct { ctl, direct_ch };
+                    crate::cli::set_stream_enabled(false);
+                    self.stream_hidden = false;
                 }
             }
         }
 
         // Music needs this session's audio device, which the boot daemon cannot
         // reach; in that mode the GUI drives even if the daemon owns the stream.
-        let drive = self.stream_owned || matches!(self.pick, Pick::Music(_));
+        let drive = (self.stream_owned || matches!(self.pick, Pick::Music(_)))
+            && !self.stream_hidden;
         if drive {
         if let Link::Direct { ctl, .. } = &self.link {
             let zone_idx = self.zone_idx;
