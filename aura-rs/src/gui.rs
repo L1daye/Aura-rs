@@ -2748,6 +2748,10 @@ pub static START_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 
 pub fn launch() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
+        // glow keeps the process far smaller than the default wgpu/D3D12 path:
+        // a background lighting app should not hold a graphics heap of hundreds
+        // of megabytes.
+        renderer: eframe::Renderer::Glow,
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1000.0, 760.0])
             .with_min_inner_size([900.0, 640.0])
