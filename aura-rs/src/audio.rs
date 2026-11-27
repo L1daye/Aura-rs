@@ -20,7 +20,9 @@ use wasapi::{
 pub const BANDS: usize = 512;
 /// Analyse every second window: 24 Hz is plenty for lighting and halves the
 /// Goertzel cost.
-const ANALYSE_EVERY: u32 = 2;
+// One analysis per window: the hop is the onset latency, and at 512 bands the
+// cost is small enough that skipping windows only added ~21 ms of delay.
+const ANALYSE_EVERY: u32 = 1;
 /// Centre frequency of each band, log-spaced 40 Hz .. 12 kHz.
 pub fn band_hz(i: usize) -> f32 {
     let n = (BANDS - 1) as f32;

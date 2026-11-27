@@ -561,6 +561,7 @@ fn run_daemon(fps: u64) -> Result<(), String> {
     let mut react = crate::music::React::default();
     // Start already overdue: the first pass must load the configuration, or the
     // strip spends the first two seconds painting black frames.
+    let mut last_sent = Instant::now();
     let mut reload_at = Instant::now() - Duration::from_secs(5);
     let mut waiting_logged = false;
 
@@ -690,7 +691,11 @@ fn run_daemon(fps: u64) -> Result<(), String> {
         }
 
         let snap = crate::audio::current();
-        smooth.update(&snap, frame_time.as_secs_f32(), react);
+        // Measured, not assumed: a fixed 1/fps makes the envelope run fast or slow
+        // whenever a frame is late.
+        let dt = last_sent.elapsed().as_secs_f32().clamp(0.001, 0.25);
+        last_sent = Instant::now();
+        smooth.update(&snap, dt, react);
         let frame = match music_mode {
             Some(m) => crate::music::render(
                 m,

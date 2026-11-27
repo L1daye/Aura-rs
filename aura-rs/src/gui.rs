@@ -436,6 +436,8 @@ struct App {
     stream_hidden: bool,
     /// When to retry taking the controller back after being shown again.
     reopen_at: Instant,
+    /// Frame interval measured for the music envelope.
+    smooth_at: Instant,
     /// Which aurora palette is active.
     aurora_scheme: u8,
     /// Gate against the recent average of the onset function.
@@ -585,6 +587,7 @@ impl App {
             tray_hidden: false,
             stream_hidden: false,
             reopen_at: Instant::now(),
+            smooth_at: Instant::now(),
             presets: d
                 .presets
                 .clone()
@@ -1729,8 +1732,11 @@ impl eframe::App for App {
         {
             let snap = crate::audio::current();
             let react = self.react();
-            self.smooth
-                .update(&snap, 1.0 / self.fps.max(1) as f32, react);
+            // Measured frame time: a fixed 1/fps makes the envelope drift
+            // whenever a frame is late, which reads as uneven reaction.
+            let dt = self.smooth_at.elapsed().as_secs_f32().clamp(0.001, 0.25);
+            self.smooth_at = Instant::now();
+            self.smooth.update(&snap, dt, react);
         }
 
         if self.start_hidden {
