@@ -1,7 +1,7 @@
 {
   "version": 1,
   "created_at": "2026-11-26T12:31:57Z",
-  "updated_at": "2026-11-27T12:43:52Z",
+  "updated_at": "2026-11-27T15:25:52Z",
   "files": {
     ".gitattributes": {
       "role": "index",
@@ -35,9 +35,9 @@
     },
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "e55d8abf99c361c2751c75dbb6de11d96df8557af535dcdf35de5103919db01d",
-      "size": 13452,
-      "normalized_sha256": "e55d8abf99c361c2751c75dbb6de11d96df8557af535dcdf35de5103919db01d"
+      "sha256": "04f7b6cc6f4b14c34216c85723c62e1e665b3195b18d7c9d4b16e8c41b310b34",
+      "size": 13403,
+      "normalized_sha256": "04f7b6cc6f4b14c34216c85723c62e1e665b3195b18d7c9d4b16e8c41b310b34"
     },
     "aoci.meta.txt": {
       "role": "index",
@@ -145,9 +145,9 @@
     },
     "aura-rs/src/cli.rs": {
       "role": "index",
-      "sha256": "cedb400ccaec9a53d43a8b8593ef6568a36c0f03d08fa372ab7b89230f622bf4",
-      "size": 25361,
-      "normalized_sha256": "cedb400ccaec9a53d43a8b8593ef6568a36c0f03d08fa372ab7b89230f622bf4"
+      "sha256": "e9174cae759124c40114571e1a92296a55476af5989dfd415aadf7ec5315baf6",
+      "size": 26301,
+      "normalized_sha256": "e9174cae759124c40114571e1a92296a55476af5989dfd415aadf7ec5315baf6"
     },
     "aura-rs/src/config.rs": {
       "role": "index",
@@ -175,9 +175,9 @@
     },
     "aura-rs/src/gui.rs": {
       "role": "index",
-      "sha256": "66c1ee2dcc23875de51712cbd74a4631dfd39efd5ebb78a7355946e1bf521b73",
-      "size": 107591,
-      "normalized_sha256": "66c1ee2dcc23875de51712cbd74a4631dfd39efd5ebb78a7355946e1bf521b73"
+      "sha256": "093ba123d5c1e162f0165e307e3f763890c027f20d44ea317630f91d486f0e19",
+      "size": 109453,
+      "normalized_sha256": "093ba123d5c1e162f0165e307e3f763890c027f20d44ea317630f91d486f0e19"
     },
     "aura-rs/src/hid.rs": {
       "role": "index",

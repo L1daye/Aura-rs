@@ -561,7 +561,10 @@ fn run_daemon(fps: u64) -> Result<(), String> {
     let mut color2 = Rgb::new(0, 0, 0);
     let mut music_mode: Option<usize> = None;
     let mut smooth = crate::music::Smoother::default();
-    let mut reload_at = Instant::now();
+    let mut react = crate::music::React::default();
+    // Start already overdue: the first pass must load the configuration, or the
+    // strip spends the first two seconds painting black frames.
+    let mut reload_at = Instant::now() - Duration::from_secs(5);
     let mut waiting_logged = false;
 
     loop {
@@ -583,6 +586,27 @@ fn run_daemon(fps: u64) -> Result<(), String> {
             }
             if let Some(c) = d.color2.as_deref().and_then(Rgb::parse) {
                 color2 = c;
+            }
+            // The music settings live in the same `spectrum` key the GUI writes:
+            // mode,kick,levelSmooth,kickSmooth,ratio,floor. Without this the
+            // background thread played a degraded effect (no hits, default
+            // smoothing) while the window was hidden.
+            if let Some(spec) = d.spectrum.as_deref() {
+                let f: Vec<&str> = spec.split(',').collect();
+                if f.len() >= 4 {
+                    react.kick = f[1].trim() == "1";
+                    if let Ok(v) = f[2].trim().parse::<u32>() {
+                        react.level_smooth = (v.min(100) as f32) / 100.0;
+                    }
+                    if let Ok(v) = f[3].trim().parse::<u32>() {
+                        react.kick_smooth = (v.min(100) as f32) / 100.0;
+                    }
+                }
+                if f.len() >= 6 {
+                    let ratio = f[4].trim().parse::<u32>().unwrap_or(50).min(100) as f32 / 100.0;
+                    let floor = f[5].trim().parse::<u32>().unwrap_or(50).min(100) as f32 / 100.0;
+                    crate::audio::set_sensitivity(ratio, floor);
+                }
             }
             let wanted = d.anim.unwrap_or_else(|| "off".into());
             if wanted != anim_name {
@@ -622,7 +646,15 @@ fn run_daemon(fps: u64) -> Result<(), String> {
                 Err(e) => {
                     if !waiting_logged { say(&format!("waiting for controller: {e}")); waiting_logged = true; }
                     fw_applied = false;
-                    std::thread::sleep(Duration::from_secs(2));
+                    // Retry briskly at first: when the GUI hands the strip over it
+                    // has only just released the handle, and a 2 s back-off there
+                    // left the lights dark for several seconds.
+                    let wait = if start.elapsed() < Duration::from_secs(6) {
+                        Duration::from_millis(120)
+                    } else {
+                        Duration::from_secs(2)
+                    };
+                    std::thread::sleep(wait);
                     continue;
                 }
             }
@@ -655,7 +687,7 @@ fn run_daemon(fps: u64) -> Result<(), String> {
         }
 
         let snap = crate::audio::current();
-        smooth.update(&snap, frame_time.as_secs_f32(), crate::music::React::default());
+        smooth.update(&snap, frame_time.as_secs_f32(), react);
         let frame = match music_mode {
             Some(m) => crate::music::render(
                 m,
@@ -665,7 +697,7 @@ fn run_daemon(fps: u64) -> Result<(), String> {
                 snap.beat,
                 [color, color2],
                 leds,
-                crate::music::React::default(),
+                react,
             ),
             None => anim.frame(start.elapsed().as_secs_f32(), leds),
         };
