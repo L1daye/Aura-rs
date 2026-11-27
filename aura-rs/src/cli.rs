@@ -517,6 +517,32 @@ fn say(msg: &str) {
     }
 }
 
+/// Set to stop the in-process stream thread the GUI starts while hidden.
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static STREAM_STOP: AtomicBool = AtomicBool::new(false);
+/// True while that thread is alive.
+static STREAM_THREAD: AtomicBool = AtomicBool::new(false);
+
+/// Drive the strip from a background thread, reusing the daemon loop.
+///
+/// The GUI cannot do this itself: Windows stops repainting a hidden or
+/// minimised window, which dropped the strip to about 9 frames a second.
+pub fn start_stream(fps: u64) {
+    if STREAM_THREAD.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    STREAM_STOP.store(false, Ordering::SeqCst);
+    std::thread::spawn(move || {
+        let _ = run_daemon(fps);
+        STREAM_THREAD.store(false, Ordering::SeqCst);
+    });
+}
+
+pub fn stop_stream() {
+    STREAM_STOP.store(true, Ordering::SeqCst);
+}
+
 fn run_daemon(fps: u64) -> Result<(), String> {
     say(&format!("daemon starting (fps={fps})"));
     unsafe { ffi::timeBeginPeriod(1) };
@@ -539,6 +565,9 @@ fn run_daemon(fps: u64) -> Result<(), String> {
     let mut waiting_logged = false;
 
     loop {
+        if STREAM_STOP.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         // Pick up configuration changes without a restart.
         if reload_at.elapsed() >= Duration::from_secs(2) {
             reload_at = Instant::now();

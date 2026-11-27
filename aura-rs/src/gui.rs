@@ -430,6 +430,12 @@ struct App {
     kick_smooth: f32,
     /// Saved custom colours.
     presets: Vec<Rgb>,
+    /// Hidden to the tray by us (not by the window manager).
+    tray_hidden: bool,
+    /// True while the background thread is driving the strip instead of us.
+    stream_hidden: bool,
+    /// When to retry taking the controller back after being shown again.
+    reopen_at: Instant,
     /// Which aurora palette is active.
     aurora_scheme: u8,
     /// Gate against the recent average of the onset function.
@@ -576,6 +582,9 @@ impl App {
             kick_smooth,
             sens_ratio,
             sens_floor,
+            tray_hidden: false,
+            stream_hidden: false,
+            reopen_at: Instant::now(),
             presets: d
                 .presets
                 .clone()
@@ -1330,6 +1339,9 @@ fn spectrum_panel(
 ///
 /// Both boxes are given the same width and the same label column, so the two
 /// slider groups line up instead of each sizing itself to its own text.
+/// Shown in the status line while the background thread owns the strip.
+const SHARED_STREAM: &str = "后台推帧";
+
 const MAX_PRESETS: usize = 8;
 
 /// Aurora palettes. This effect is picked for its look, so it ships its own
@@ -1732,6 +1744,7 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             self.close_prompt = false;
+            self.tray_hidden = false;
         }
         if QUIT_REQUEST.swap(false, std::sync::atomic::Ordering::Relaxed) {
             self.allow_close = true;
@@ -1757,6 +1770,7 @@ impl eframe::App for App {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
                 Some("tray") => {
+                    self.tray_hidden = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 }
                 _ => self.close_prompt = true,
@@ -1776,6 +1790,33 @@ impl eframe::App for App {
         if self.stream_recheck.elapsed() >= Duration::from_secs(2) {
             self.stream_recheck = Instant::now();
             self.stream_owned = !crate::ffi::stream_owner_present();
+        }
+
+        // A hidden or minimised window gets no repaints on Windows, so the strip
+        // is handed to a background thread while we are out of sight.
+        {
+            let minimised = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+            let hidden = minimised || self.tray_hidden;
+            if hidden != self.stream_hidden {
+                self.stream_hidden = hidden;
+                if hidden {
+                    self.link = Link::ConfigOnly(SHARED_STREAM.to_string());
+                    crate::cli::start_stream(self.fps as u64);
+                } else {
+                    crate::cli::stop_stream();
+                    self.reopen_at = Instant::now();
+                }
+            }
+            // Taking the controller back needs the other thread to have let go.
+            if !self.stream_hidden
+                && matches!(self.link, Link::ConfigOnly(_))
+                && self.reopen_at.elapsed() >= Duration::from_millis(600)
+            {
+                self.reopen_at = Instant::now();
+                if let Ok((ctl, _, direct_ch)) = open_controller(self.zone_idx) {
+                    self.link = Link::Direct { ctl, direct_ch };
+                }
+            }
         }
 
         // Music needs this session's audio device, which the boot daemon cannot
@@ -1894,6 +1935,7 @@ impl App {
                             self.remembered_close = Some("tray".into());
                             self.persist();
                         }
+                        self.tray_hidden = true;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                     }
                     if ui
