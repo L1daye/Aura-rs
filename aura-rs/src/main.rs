@@ -6,8 +6,14 @@
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
-    if args.is_empty() {
+    // --tray is what autostart uses: same app as a double-click, but it comes
+    // up hidden with only the tray icon showing.
+    let tray_start = args.first().map(|a| a.as_str()) == Some("--tray");
+    if args.is_empty() || tray_start {
         hide_console();
+        if tray_start {
+            aura_rs::gui::START_HIDDEN.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         if already_running().is_some() {
             // Ask the running instance to come forward instead of starting a
             // second streaming loop. Falls back to a notice if it is not there.
@@ -24,6 +30,15 @@ fn main() {
             let _ = e;
         }
         return;
+    }
+
+    // A daemon launched from the Run key or a task would otherwise sit in a
+    // console window. Started from a terminal the console belongs to the
+    // shell and hide_console() leaves it alone.
+    if args.first().map(|a| a.as_str()) == Some("daemon") {
+        hide_console();
+        // Tells a later GUI that this process already drives the LEDs.
+        aura_rs::ffi::claim_stream_owner();
     }
 
     if aura_rs::cli::entry() != 0 {

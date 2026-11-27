@@ -51,6 +51,10 @@ enum Cmd {
     Daemon {
         #[arg(long, default_value_t = 60)]
         fps: u64,
+        /// Use this defaults file instead of the per-user one. Needed when the
+        /// daemon runs as SYSTEM at boot, where LOCALAPPDATA is not the user's.
+        #[arg(long)]
+        config: Option<String>,
     },
     /// Paint every LED of a zone with one colour.
     Static {
@@ -305,7 +309,12 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             return save_defaults(&d).map(|p| println!("defaults saved to {}", p.display()));
         }
-        Cmd::Daemon { fps } => return run_daemon(fps),
+        Cmd::Daemon { fps, config } => {
+            if let Some(path) = config {
+                std::env::set_var("AURA_CONFIG", path);
+            }
+            return run_daemon(fps);
+        }
         _ => {}
     }
 
@@ -471,8 +480,40 @@ fn run(cli: Cli) -> Result<(), String> {
 // Daemon: own the controller forever, survive sleep/resume and device resets
 // ---------------------------------------------------------------------------
 
+/// Print to the console AND append to `%LOCALAPPDATA%\aura-rs\daemon.log`.
+///
+/// The daemon runs with no window at logon, so the file is the only way to tell
+/// afterwards whether it started, found the controller, or died.
+fn say(msg: &str) {
+    println!("{msg}");
+    // Under the boot task this runs as SYSTEM, whose LOCALAPPDATA is the system
+    // profile. Follow the explicit config path instead so the log lands next to
+    // the file the user actually edits.
+    let dir = std::env::var_os("AURA_CONFIG")
+        .map(std::path::PathBuf::from)
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(|d| {
+            let mut p = std::path::PathBuf::from(d);
+            p.push("aura-rs");
+            p
+        }));
+    if let Some(dir) = dir {
+        let _ = std::fs::create_dir_all(&dir);
+        let mut p = dir;
+        p.push("daemon.log");
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+            use std::io::Write;
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let _ = writeln!(f, "[{secs}] {msg}");
+        }
+    }
+}
+
 fn run_daemon(fps: u64) -> Result<(), String> {
-    println!("aura-rs daemon starting (fps={fps}), Ctrl+C to stop");
+    say(&format!("daemon starting (fps={fps})"));
     unsafe { ffi::timeBeginPeriod(1) };
     let frame_time = Duration::from_micros(1_000_000 / fps.max(1));
     let start = Instant::now();
@@ -486,7 +527,11 @@ fn run_daemon(fps: u64) -> Result<(), String> {
     let mut fw_effect: Option<Effect> = None;
     let mut fw_applied = false;
     let mut color = Rgb::new(255, 255, 255);
+    let mut color2 = Rgb::new(0, 0, 0);
+    let mut music_mode: Option<usize> = None;
+    let mut smooth = crate::music::Smoother::default();
     let mut reload_at = Instant::now();
+    let mut waiting_logged = false;
 
     loop {
         // Pick up configuration changes without a restart.
@@ -502,18 +547,32 @@ fn run_daemon(fps: u64) -> Result<(), String> {
             if let Some(c) = d.color.as_deref().and_then(Rgb::parse) {
                 color = c;
             }
+            if let Some(c) = d.color2.as_deref().and_then(Rgb::parse) {
+                color2 = c;
+            }
             let wanted = d.anim.unwrap_or_else(|| "off".into());
             if wanted != anim_name {
                 anim_name = wanted.clone();
                 fw_applied = false;
-                if let Some(rest) = anim_name.strip_prefix("fw:") {
+                if let Some(rest) = anim_name.strip_prefix("music:") {
+                    // Music frames come from the loopback analyser, not from the
+                    // animation engine; the capture only runs while one is picked.
+                    music_mode = crate::music::index_of(rest);
+                    crate::audio::start();
+                    fw_effect = None;
+                    anim = Animation::Off;
+                } else if let Some(rest) = anim_name.strip_prefix("fw:") {
+                    music_mode = None;
+                    crate::audio::stop();
                     fw_effect = Effect::from_name(rest);
                     anim = Animation::Off;
                 } else {
+                    music_mode = None;
+                    crate::audio::stop();
                     fw_effect = None;
                     anim = Animation::parse(&anim_name, color).unwrap_or(Animation::Off);
                 }
-                println!("effect -> {anim_name}");
+                say(&format!("effect -> {anim_name}"));
             } else if fw_effect.is_none() {
                 // Colour may have changed for the same animation.
                 anim = Animation::parse(&anim_name, color).unwrap_or(Animation::Off);
@@ -523,11 +582,11 @@ fn run_daemon(fps: u64) -> Result<(), String> {
         if ctl.is_none() {
             match find_controller(None) {
                 Ok(c) => {
-                    println!("controller connected ({} zones)", c.zones.len());
+                    say(&format!("controller connected ({} zones)", c.zones.len()));
                     ctl = Some(c);
                 }
                 Err(e) => {
-                    eprintln!("waiting for controller: {e}");
+                    if !waiting_logged { say(&format!("waiting for controller: {e}")); waiting_logged = true; }
                     fw_applied = false;
                     std::thread::sleep(Duration::from_secs(2));
                     continue;
@@ -545,7 +604,7 @@ fn run_daemon(fps: u64) -> Result<(), String> {
                 let ctl_ref = ctl.as_ref().expect("controller present");
                 if let Some(z) = ctl_ref.zones.get(zone_idx).cloned() {
                     let _ = ctl_ref.send_effect(&z, effect, color, leds);
-                    println!("firmware effect applied on zone {zone_idx}");
+                    say(&format!("firmware effect applied on zone {zone_idx}"));
                 }
                 fw_applied = true;
             }
@@ -553,7 +612,29 @@ fn run_daemon(fps: u64) -> Result<(), String> {
             continue;
         }
 
-        let frame = anim.frame(start.elapsed().as_secs_f32(), leds);
+        // A boot daemon runs in session 0, which has no render endpoint of its
+        // own, so it cannot capture anything. Yield to the tray app in that case
+        // instead of painting black over a working strip.
+        if music_mode.is_some() && !crate::audio::current().live {
+            std::thread::sleep(Duration::from_millis(200));
+            continue;
+        }
+
+        let snap = crate::audio::current();
+        smooth.update(&snap, frame_time.as_secs_f32(), crate::music::React::default());
+        let frame = match music_mode {
+            Some(m) => crate::music::render(
+                m,
+                start.elapsed().as_secs_f32(),
+                &smooth,
+                snap.live,
+                snap.beat,
+                [color, color2],
+                leds,
+                crate::music::React::default(),
+            ),
+            None => anim.frame(start.elapsed().as_secs_f32(), leds),
+        };
         let result = ctl
             .as_ref()
             .expect("controller present")
@@ -561,7 +642,7 @@ fn run_daemon(fps: u64) -> Result<(), String> {
 
         if let Err(e) = result {
             // Sleep/resume or the vendor service reclaiming the device lands here.
-            eprintln!("write failed ({e}); reconnecting");
+            say(&format!("write failed ({e}); reconnecting"));
             ctl = None;
             std::thread::sleep(Duration::from_millis(500));
             continue;

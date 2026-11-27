@@ -317,7 +317,10 @@ fn anim_uses_color(id: &str) -> bool {
             | "radar"
             | "meter"
             | "wave"
-            | "aurora"
+            | "orbit"
+            | "breathe-dual"
+            | "stack"
+            | "zipper"
             | "sparkle"
     )
 }
@@ -363,6 +366,7 @@ enum Page {
 enum Pick {
     Anim(usize),
     Fw(usize),
+    Music(usize),
 }
 
 struct App {
@@ -409,6 +413,36 @@ struct App {
     /// When a colour last changed; the defaults file is written once the user
     /// stops moving the picker instead of on every drag frame.
     color_dirty: Option<Instant>,
+    /// Render endpoint to capture for music mode; None follows the system.
+    audio_device: Option<String>,
+    /// One-shot: hide the window after the first frame when started by autostart.
+    start_hidden: bool,
+    /// Pre-logon boot task registered (runs as SYSTEM before anyone logs in).
+    boot_start: bool,
+    boot_failed: bool,
+    /// Spectrum panel: 0 = bars, 1 = curve.
+    spec_mode: u8,
+    /// Layer a kick pulse on top of the loudness.
+    kick: bool,
+    /// Loudness smoothing: 0 = snappy, 1 = calm.
+    level_smooth: f32,
+    /// Hit smoothing: 0 = sharp short hits, 1 = long soft swells.
+    kick_smooth: f32,
+    /// Saved custom colours.
+    presets: Vec<Rgb>,
+    /// Which aurora palette is active.
+    aurora_scheme: u8,
+    /// Gate against the recent average of the onset function.
+    sens_ratio: f32,
+    /// Fixed part of the gate; raises the bar for quiet material.
+    sens_floor: f32,
+    /// Attack/release smoothing for the music modes.
+    smooth: crate::music::Smoother,
+    /// Folded rail groups: bit0 effects, bit1 music.
+    rail_fold: u8,
+    /// False when a boot-time daemon already owns the LED stream.
+    stream_owned: bool,
+    stream_recheck: Instant,
     link: Link,
 }
 
@@ -426,7 +460,11 @@ impl App {
         install_style(&cc.egui_ctx);
         let mut initial = Pick::Anim(7);
         if let Some(name) = d.anim.as_deref() {
-            if let Some(rest) = name.strip_prefix("fw:") {
+            if let Some(rest) = name.strip_prefix("music:") {
+                if let Some(i) = crate::music::index_of(rest) {
+                    initial = Pick::Music(i);
+                }
+            } else if let Some(rest) = name.strip_prefix("fw:") {
                 if let Some(i) = Effect::all().iter().position(|(n, _)| *n == rest) {
                     initial = Pick::Fw(i);
                 }
@@ -461,6 +499,35 @@ impl App {
                 }
             }
         }
+
+        // spectrum packs the panel mode and the circled band range.
+        let spec = d.spectrum.clone().unwrap_or_default();
+        let mut sp = spec.split(',');
+        let spec_mode = sp.next().and_then(|v| v.trim().parse().ok()).unwrap_or(0u8);
+        let kick = sp.next().map(|v| v.trim() == "1").unwrap_or(false);
+        let level_smooth = sp
+            .next()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map(|v| (v.min(100) as f32) / 100.0)
+            .unwrap_or(0.35);
+        let kick_smooth = sp
+            .next()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map(|v| (v.min(100) as f32) / 100.0)
+            .unwrap_or(0.35);
+        let sens_ratio = sp
+            .next()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map(|v| (v.min(100) as f32) / 100.0)
+            .unwrap_or(0.5);
+        let sens_floor = sp
+            .next()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map(|v| (v.min(100) as f32) / 100.0)
+            .unwrap_or(0.5);
+
+        let audio_device = d.audio_device.clone().filter(|s| !s.is_empty());
+        crate::audio::set_target(audio_device.clone());
 
         App {
             pick: initial,
@@ -501,6 +568,29 @@ impl App {
             )
             .unwrap_or_default(),
             perled,
+            audio_device,
+            start_hidden: START_HIDDEN.load(std::sync::atomic::Ordering::Relaxed),
+            spec_mode,
+            kick,
+            level_smooth,
+            kick_smooth,
+            sens_ratio,
+            sens_floor,
+            presets: d
+                .presets
+                .clone()
+                .unwrap_or_default()
+                .split(',')
+                .filter_map(|t| Rgb::parse(t.trim()))
+                .take(MAX_PRESETS)
+                .collect(),
+            aurora_scheme: d.aurora.unwrap_or(0) as u8 % AURORA.len() as u8,
+            smooth: crate::music::Smoother::default(),
+            rail_fold: d.rail_fold.unwrap_or(0),
+            boot_start: crate::ffi::boot_start_present(),
+            boot_failed: false,
+            stream_owned: !crate::ffi::stream_owner_present(),
+            stream_recheck: Instant::now(),
             sel_led: None,
             last_frame: Vec::new(),
             color_dirty: None,
@@ -511,8 +601,15 @@ impl App {
     fn anim(&self) -> Animation {
         match self.pick {
             Pick::Anim(i) => {
-                Animation::parse2(Animation::names()[i].0, self.color, self.color2)
-                    .unwrap_or(Animation::Off)
+                let id = Animation::names()[i].0;
+                if id == "aurora" {
+                    let (_, _, c1, c2) = AURORA[(self.aurora_scheme as usize) % AURORA.len()];
+                    return Animation::Aurora {
+                        c1: Rgb::new(c1[0], c1[1], c1[2]),
+                        c2: Rgb::new(c2[0], c2[1], c2[2]),
+                    };
+                }
+                Animation::parse2(id, self.color, self.color2).unwrap_or(Animation::Off)
             }
             // Firmware effects run on the controller; the preview shows a close
             // local match so the strip and the window do not disagree wildly.
@@ -537,12 +634,15 @@ impl App {
                 },
                 _ => Animation::Static(self.color),
             },
+            // Music frames are built from the analyser, never from an Animation.
+            Pick::Music(_) => Animation::Off,
         }
     }
 
     fn uses_color(&self) -> bool {
         match self.pick {
             Pick::Anim(i) => anim_uses_color(Animation::names()[i].0),
+            Pick::Music(_) => true,
             Pick::Fw(i) => fw_uses_color(Effect::all()[i].0),
         }
     }
@@ -556,6 +656,22 @@ impl App {
     }
 
     fn frame_colors(&self) -> Vec<Rgb> {
+        // Music modes are driven by what the machine is playing, not by the
+        // clock, so they never touch the animation engine.
+        if let Pick::Music(i) = self.pick {
+            let snap = crate::audio::current();
+            let frame = crate::music::render(
+                i,
+                self.start.elapsed().as_secs_f32(),
+                &self.smooth,
+                snap.live,
+                snap.beat,
+                [self.color, self.color2],
+                self.leds,
+                self.react(),
+            );
+            return self.overlay_leds(frame);
+        }
         let frame = self
             .anim()
             .render(self.start.elapsed().as_secs_f32(), self.leds, self.mods());
@@ -563,6 +679,20 @@ impl App {
         // bright that LED is at this instant, the LED's colour decides what
         // light it is. Multiplying by the frame's peak channel leaves the motion
         // (chase, breathing, wave) untouched and only swaps the hue.
+        self.overlay_leds(frame)
+    }
+
+    /// How the music effects react; loudness is the base, kick is a layer.
+    fn react(&self) -> crate::music::React {
+        crate::music::React {
+            kick: self.kick,
+            level_smooth: self.level_smooth,
+            kick_smooth: self.kick_smooth,
+        }
+    }
+
+    /// Apply the per-LED colour overrides on top of a rendered frame.
+    fn overlay_leds(&self, frame: Vec<Rgb>) -> Vec<Rgb> {
         frame
             .iter()
             .enumerate()
@@ -583,6 +713,7 @@ impl App {
             anim: Some(match self.pick {
                 Pick::Anim(i) => Animation::names()[i].0.to_string(),
                 Pick::Fw(i) => format!("fw:{}", Effect::all()[i].0),
+                Pick::Music(i) => format!("music:{}", crate::music::id(i)),
             }),
             color: Some(format!(
                 "{:02x}{:02x}{:02x}",
@@ -599,6 +730,25 @@ impl App {
             theme: Some(self.theme_idx),
             lang: Some(lang()),
             close_action: self.remembered_close.clone(),
+            audio_device: self.audio_device.clone(),
+            spectrum: Some(format!(
+                "{},{},{},{},{},{}",
+                self.spec_mode,
+                u8::from(self.kick),
+                (self.level_smooth * 100.0).round() as u32,
+                (self.kick_smooth * 100.0).round() as u32,
+                (self.sens_ratio * 100.0).round() as u32,
+                (self.sens_floor * 100.0).round() as u32
+            )),
+            rail_fold: Some(self.rail_fold),
+            aurora: Some(self.aurora_scheme),
+            presets: Some(
+                self.presets
+                    .iter()
+                    .map(|c| format!("{:02x}{:02x}{:02x}", c.r, c.g, c.b))
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ),
             perled: Some(
                 self.perled
                     .iter()
@@ -618,8 +768,21 @@ impl App {
     fn two_color(&self) -> bool {
         matches!(self.pick, Pick::Anim(i) if matches!(
             Animation::names()[i].0,
-            "dual" | "collide" | "wave" | "aurora" | "comet" | "breathe-gradient"
+            "dual"
+                | "collide"
+                | "wave"
+                | "comet"
+                | "breathe-gradient"
+                | "orbit"
+                | "breathe-dual"
+                | "stack"
+                | "zipper"
         ))
+    }
+
+    /// Aurora ignores the picker and uses one of its own palettes.
+    fn is_aurora(&self) -> bool {
+        matches!(self.pick, Pick::Anim(i) if Animation::names()[i].0 == "aurora")
     }
 
     fn select_alt(&mut self, alt: bool) {
@@ -990,6 +1153,259 @@ fn led_strip(
     None
 }
 
+/// 40 -> "40", 1600 -> "1.6k", 12000 -> "12k"
+fn hz_label(i: usize) -> String {
+    let hz = crate::audio::band_hz(i.min(crate::audio::BANDS - 1));
+    if hz >= 1000.0 {
+        let k = hz / 1000.0;
+        if k >= 10.0 {
+            format!("{k:.0}k")
+        } else {
+            format!("{k:.1}k")
+        }
+    } else {
+        format!("{hz:.0}")
+    }
+}
+
+fn band_at(x: f32, plot: Rect, n: usize) -> usize {
+    let t = ((x - plot.left()) / plot.width().max(1.0)).clamp(0.0, 1.0);
+    (t * (n - 1) as f32).round() as usize
+}
+
+/// Frequency display under the preview: bars or a curve on a log axis.
+fn spectrum_panel(
+    ui: &mut egui::Ui,
+    snap: &crate::audio::Snapshot,
+    mode: &mut u8,
+    kick: &mut bool,
+    level_smooth: &mut f32,
+    kick_smooth: &mut f32,
+    sens_ratio: &mut f32,
+    sens_floor: &mut f32,
+    pulse: f32,
+    flux: f32,
+    threshold: f32,
+) {
+    let n = crate::audio::BANDS;
+    egui::Frame::NONE
+        .fill(card())
+        .corner_radius(CornerRadius::same(16))
+        .inner_margin(Margin::same(20))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(tr("频率", "Spectrum")).size(13.0).color(TEXT2));
+                ui.add_space(12.0);
+                if segmented(ui, tr("柱状", "Bars"), *mode == 0) {
+                    *mode = 0;
+                }
+                ui.add_space(2.0);
+                if segmented(ui, tr("曲线", "Curve"), *mode == 1) {
+                    *mode = 1;
+                }
+                ui.add_space(14.0);
+                // A checkbox, not a mode switch: the hit rides on top of the
+                // loudness instead of replacing it.
+                ui.checkbox(kick, tr("鼓点叠加", "Add hits"));
+                if *kick {
+                    // Live hit strength, so the sliders can be judged by eye.
+                    ui.add_space(8.0);
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(6.0, 14.0), Sense::hover());
+                    let h = r.height() * pulse.clamp(0.0, 1.0);
+                    ui.painter()
+                        .rect_filled(r, CornerRadius::same(2), raised());
+                    ui.painter().rect_filled(
+                        Rect::from_min_max(
+                            egui::pos2(r.left(), r.bottom() - h),
+                            egui::pos2(r.right(), r.bottom()),
+                        ),
+                        CornerRadius::same(2),
+                        accent(),
+                    );
+                    // The number the slider is really tuning: what the detector
+                    // measures this frame against what it needs to fire.
+                    ui.add_space(10.0);
+                    let hitting = flux >= threshold;
+                    ui.label(
+                        RichText::new(format!("{flux:.2} / {threshold:.2}"))
+                            .size(11.0)
+                            .color(if hitting { accent() } else { MUTED }),
+                    );
+                }
+            });
+            ui.add_space(8.0);
+            // Two titled blocks: what the lights do with a hit on the left, how
+            // the detector decides a hit happened on the right.
+            // set_width sets the *content* width; each side adds BLOCK_PAD, and
+            // forgetting that pushes the pair past the card's right edge.
+            let block_w = ((ui.available_width() - 12.0) * 0.5 - 2.0 * BLOCK_PAD).max(210.0);
+            ui.horizontal(|ui| {
+                slider_block(
+                    ui,
+                    tr("跟随平滑度调节", "Follow smoothing"),
+                    &mut [
+                        (tr("音量", "Level"), level_smooth),
+                        (tr("鼓点", "Hit"), kick_smooth),
+                    ],
+                    block_w,
+                );
+                ui.add_space(12.0);
+                slider_block(
+                    ui,
+                    tr("鼓点识别调节", "Onset detection"),
+                    &mut [
+                        (tr("识别灵敏度", "Sensitivity"), sens_ratio),
+                        (tr("算法灵敏度", "Algorithm"), sens_floor),
+                    ],
+                    block_w,
+                );
+            });
+            ui.add_space(10.0);
+
+            let (rect, _resp) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 148.0), Sense::hover());
+            let painter = ui.painter_at(rect);
+            painter.rect_filled(rect, CornerRadius::same(10), bg());
+            let plot = Rect::from_min_max(
+                egui::pos2(rect.left() + 12.0, rect.top() + 10.0),
+                egui::pos2(rect.right() - 12.0, rect.bottom() - 22.0),
+            );
+            let x_of = |i: usize| plot.left() + plot.width() * i as f32 / (n - 1).max(1) as f32;
+
+            // Axis ticks, log spaced by construction of the bands.
+            for hz in [40.0f32, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0, 10000.0] {
+                let i = crate::audio::band_index_of(hz);
+                let x = x_of(i);
+                painter.line_segment(
+                    [egui::pos2(x, plot.bottom()), egui::pos2(x, plot.bottom() + 4.0)],
+                    Stroke::new(1.0, hairline()),
+                );
+                painter.text(
+                    egui::pos2(x, rect.bottom() - 8.0),
+                    egui::Align2::CENTER_CENTER,
+                    hz_label(i),
+                    FontId::monospace(9.0),
+                    MUTED,
+                );
+            }
+
+            let cool = Color32::from_rgb(0x5e, 0xa8, 0xff);
+            if *mode == 0 {
+                let bw = (plot.width() / n as f32) * 0.62;
+                for i in 0..n {
+                    let v = if snap.live { snap.bands[i] } else { 0.0 };
+                    let x = x_of(i);
+                    let top = plot.bottom() - plot.height() * v.clamp(0.0, 1.0);
+                    let mix = i as f32 / (n - 1) as f32;
+                    let col = Color32::from_rgb(
+                        (cool.r() as f32 + (accent().r() as f32 - cool.r() as f32) * mix) as u8,
+                        (cool.g() as f32 + (accent().g() as f32 - cool.g() as f32) * mix) as u8,
+                        (cool.b() as f32 + (accent().b() as f32 - cool.b() as f32) * mix) as u8,
+                    );
+                    painter.rect_filled(
+                        Rect::from_min_max(
+                            egui::pos2(x - bw / 2.0, top),
+                            egui::pos2(x + bw / 2.0, plot.bottom()),
+                        ),
+                        CornerRadius::same(2),
+                        col,
+                    );
+                }
+            } else {
+                let pts: Vec<egui::Pos2> = (0..n)
+                    .map(|i| {
+                        let v = if snap.live { snap.bands[i] } else { 0.0 };
+                        egui::pos2(x_of(i), plot.bottom() - plot.height() * v.clamp(0.0, 1.0))
+                    })
+                    .collect();
+                for w in pts.windows(2) {
+                    painter.line_segment([w[0], w[1]], Stroke::new(1.6, accent()));
+                }
+            }
+        });
+}
+
+/// A titled box holding labelled 0..1 sliders, used above the spectrum chart.
+///
+/// Both boxes are given the same width and the same label column, so the two
+/// slider groups line up instead of each sizing itself to its own text.
+const MAX_PRESETS: usize = 8;
+
+/// Aurora palettes. This effect is picked for its look, so it ships its own
+/// schemes instead of following the primary/secondary picker.
+const AURORA: [(&str, &str, [u8; 3], [u8; 3]); 4] = [
+    ("极夜", "Night", [0x1f, 0xbf, 0x75], [0x1e, 0x5f, 0xd6]),
+    ("深海", "Deep", [0x1a, 0x8f, 0xa8], [0x7f, 0xd4, 0xff]),
+    ("焰火", "Ember", [0xff, 0x7a, 0x2f], [0xb3, 0x1b, 0x4d]),
+    ("霓虹", "Neon", [0xb0, 0x6b, 0xff], [0x23, 0xd3, 0xc0]),
+];
+
+const BLOCK_LABEL_W: f32 = 74.0;
+const BLOCK_PAD: f32 = 14.0;
+
+fn slider_block(ui: &mut egui::Ui, title: &str, rows: &mut [(&str, &mut f32)], width: f32) {
+    egui::Frame::NONE
+        .fill(bg())
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::same(BLOCK_PAD as i8))
+        .show(ui, |ui| {
+            // Frames inherit the parent layout; inside a horizontal row that
+            // would put the title and every slider on one line.
+            ui.vertical(|ui| {
+                ui.set_width(width);
+                ui.label(RichText::new(title).size(12.0).color(TEXT2));
+                ui.add_space(10.0);
+                let slider_w = width - BLOCK_LABEL_W - 6.0;
+                for (label, value) in rows.iter_mut() {
+                    ui.horizontal(|ui| {
+                        let (cell, _) =
+                            ui.allocate_exact_size(Vec2::new(BLOCK_LABEL_W, 22.0), Sense::hover());
+                        ui.painter().text(
+                            egui::pos2(cell.left(), cell.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            *label,
+                            FontId::proportional(12.0),
+                            MUTED,
+                        );
+                        ui.spacing_mut().slider_width = slider_w.max(80.0);
+                        ui.add(egui::Slider::new(&mut **value, 0.0..=1.0).show_value(false));
+                    });
+                    ui.add_space(6.0);
+                }
+            });
+        });
+}
+
+/// A collapsible group header. Returns true when clicked.
+fn fold_header(ui: &mut egui::Ui, label: &str, folded: bool) -> bool {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::click());
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(6), raised());
+    }
+    let col = if resp.hovered() { TEXT } else { MUTED };
+    // A drawn chevron: the ▾/▸ glyphs are missing from the loaded UI font.
+    let c = egui::pos2(rect.left() + 12.0, rect.center().y);
+    let d = 3.5;
+    let pts = if folded {
+        [c + Vec2::new(-d, -d), c + Vec2::new(d, 0.0), c + Vec2::new(-d, d)]
+    } else {
+        [c + Vec2::new(-d, -d), c + Vec2::new(0.0, d), c + Vec2::new(d, -d)]
+    };
+    ui.painter()
+        .add(egui::Shape::line(pts.to_vec(), Stroke::new(1.4, col)));
+    ui.painter().text(
+        egui::pos2(rect.left() + 26.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(12.0),
+        col,
+    );
+    resp.clicked()
+}
+
 fn section_label(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).size(12.0).color(MUTED));
     ui.add_space(8.0);
@@ -1294,6 +1710,24 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         ctx.request_repaint_after(Duration::from_millis(1000 / self.fps));
 
+        // The capture thread owns onset detection; it needs the live setting.
+        crate::audio::set_sensitivity(self.sens_ratio, self.sens_floor);
+
+        // Smooth the analyser once per frame; the LEDs read the smoothed copy.
+        {
+            let snap = crate::audio::current();
+            let react = self.react();
+            self.smooth
+                .update(&snap, 1.0 / self.fps.max(1) as f32, react);
+        }
+
+        if self.start_hidden {
+            // with_visible(false) is not always honoured for the first frame;
+            // hide again once the window exists but keep the tray icon.
+            self.start_hidden = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+
         if SHOW_REQUEST.swap(false, std::sync::atomic::Ordering::Relaxed) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -1328,6 +1762,26 @@ impl eframe::App for App {
                 _ => self.close_prompt = true,
             }
         }
+        // Loopback capture only runs while a music mode is selected: there is no
+        // reason to hold an audio session open for the rest of the app.
+        let wants_audio = matches!(self.pick, Pick::Music(_));
+        if wants_audio && !crate::audio::running() {
+            crate::audio::start();
+        } else if !wants_audio && crate::audio::running() {
+            crate::audio::stop();
+        }
+
+        // A boot-time daemon may already own the controller; streaming from here
+        // as well would interleave frames and make the strip stutter.
+        if self.stream_recheck.elapsed() >= Duration::from_secs(2) {
+            self.stream_recheck = Instant::now();
+            self.stream_owned = !crate::ffi::stream_owner_present();
+        }
+
+        // Music needs this session's audio device, which the boot daemon cannot
+        // reach; in that mode the GUI drives even if the daemon owns the stream.
+        let drive = self.stream_owned || matches!(self.pick, Pick::Music(_));
+        if drive {
         if let Link::Direct { ctl, .. } = &self.link {
             let zone_idx = self.zone_idx;
             if let Pick::Fw(i) = self.pick {
@@ -1349,6 +1803,7 @@ impl eframe::App for App {
                 }
                 self.last_send = Instant::now();
             }
+        }
         }
     }
 
@@ -1483,6 +1938,13 @@ impl App {
         );
         ui.add_space(24.0);
 
+        // The page is taller than most windows; without this the lower cards
+        // (music capture, endpoints) are simply unreachable.
+        egui::ScrollArea::vertical()
+            .id_salt("settings_scroll")
+            .auto_shrink([false, false])
+            .max_height((ui.available_height() - 12.0).max(160.0))
+            .show(ui, |ui| {
         egui::Frame::NONE
             .fill(card())
             .corner_radius(CornerRadius::same(16))
@@ -1559,6 +2021,50 @@ impl App {
             .inner_margin(Margin::same(20))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
+                let mut boot = self.boot_start;
+                if ui
+                    .checkbox(
+                        &mut boot,
+                        tr(
+                            "开机即启动（登录前，需要管理员）",
+                            "Start at boot, before logon (needs admin)",
+                        ),
+                    )
+                    .changed()
+                {
+                    let ok = crate::ffi::set_boot_start(boot);
+                    self.boot_start = crate::ffi::boot_start_present();
+                    self.boot_failed = !ok || self.boot_start != boot;
+                }
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(tr(
+                        "这一项用 SYSTEM 身份在“开机时”触发，不等任何人登录；登录后界面会接管托盘但不再推帧，避免两个进程抢同一根灯带。",
+                        "Runs as SYSTEM on the boot trigger, before anyone logs in. The tray app still starts at logon but stops streaming so the two never fight over the strip.",
+                    ))
+                    .size(11.0)
+                    .color(MUTED),
+                );
+                if self.boot_failed {
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(tr(
+                            "创建失败：需要以管理员身份运行本程序",
+                            "Failed: run this program as administrator",
+                        ))
+                        .size(11.0)
+                        .color(Color32::from_rgb(0xe5, 0x48, 0x4d)),
+                    );
+                }
+            });
+
+        ui.add_space(16.0);
+        egui::Frame::NONE
+            .fill(card())
+            .corner_radius(CornerRadius::same(16))
+            .inner_margin(Margin::same(20))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 ui.label(RichText::new(tr("关于", "About")).size(12.0).color(MUTED));
                 ui.add_space(8.0);
                 kv(ui, tr("版本", "Version"), env!("CARGO_PKG_VERSION"));
@@ -1569,6 +2075,47 @@ impl App {
                 kv(ui, tr("固件", "Firmware"), &fw);
                 kv(ui, tr("主板", "Board"), &self.board);
                 kv(ui, tr("控制器", "Controller"), "0B05:19AF");
+            });
+
+        ui.add_space(24.0);
+
+        // --- music capture source -------------------------------------------
+        egui::Frame::NONE
+            .fill(card())
+            .corner_radius(CornerRadius::same(16))
+            .inner_margin(Margin::same(20))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(RichText::new(tr("音乐采集", "Music capture")).size(13.0).color(TEXT2));
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(tr(
+                        "音乐律动抓的是哪个播放设备。用 VoiceMeeter 一类别虚拟声卡时，要选音乐真正被送进的那个虚拟输入。",
+                        "Which playback endpoint the music modes listen to. With a virtual mixer such as VoiceMeeter, pick the virtual input the music is actually routed into.",
+                    ))
+                    .size(11.0)
+                    .color(MUTED),
+                );
+                ui.add_space(12.0);
+
+                let mut pick: Option<Option<String>> = None;
+                let current = self.audio_device.clone();
+                if row(ui, tr("跟随系统默认", "System default"), current.is_none()).0 {
+                    pick = Some(None);
+                }
+                for name in crate::audio::endpoints() {
+                    let selected = current.as_deref() == Some(name.as_str());
+                    if row(ui, &name, selected).0 {
+                        pick = Some(Some(name.clone()));
+                    }
+                }
+                if let Some(choice) = pick {
+                    if choice != self.audio_device {
+                        self.audio_device = choice.clone();
+                        crate::audio::set_target(choice);
+                        self.persist();
+                    }
+                }
             });
 
         ui.add_space(24.0);
@@ -1583,6 +2130,7 @@ impl App {
         {
             self.page = Page::Main;
         }
+            });
     }
 
     fn rail_body(&mut self, ui: &mut egui::Ui) {
@@ -1602,38 +2150,46 @@ impl App {
         });
 
         ui.add_space(24.0);
-        section_label(ui, tr("灯效", "Effects"));
 
         let mut pick: Option<Pick> = None;
         let mut selected_rect: Option<Rect> = None;
         let anims = Animation::names();
-        let fws = Effect::all();
         let list_h = (ui.available_height() - 212.0).max(150.0);
+        let mut fold = self.rail_fold;
         egui::ScrollArea::vertical()
             .id_salt("rail_scroll")
             .max_height(list_h)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
-                for (i, (_, zh, en)) in anims.iter().enumerate() {
-                    let (hit, rect) = row(ui, tr(zh, en), self.pick == Pick::Anim(i));
-                    if hit {
-                        pick = Some(Pick::Anim(i));
-                    }
-                    if self.pick == Pick::Anim(i) {
-                        selected_rect = Some(rect);
+                if fold_header(ui, tr("灯效", "Effects"), fold & 1 != 0) {
+                    fold ^= 1;
+                }
+                if fold & 1 == 0 {
+                    for (i, (_, zh, en)) in anims.iter().enumerate() {
+                        let (hit, rect) = row(ui, tr(zh, en), self.pick == Pick::Anim(i));
+                        if hit {
+                            pick = Some(Pick::Anim(i));
+                        }
+                        if self.pick == Pick::Anim(i) {
+                            selected_rect = Some(rect);
+                        }
                     }
                 }
-                ui.add_space(20.0);
-                section_label(ui, tr("固件效果", "Firmware"));
-                for (i, (id, _)) in fws.iter().enumerate() {
-                    let (zh, en) = fw_label(id);
-                    let (hit, rect) = row(ui, tr(zh, en), self.pick == Pick::Fw(i));
-                    if hit {
-                        pick = Some(Pick::Fw(i));
-                    }
-                    if self.pick == Pick::Fw(i) {
-                        selected_rect = Some(rect);
+
+                ui.add_space(12.0);
+                if fold_header(ui, tr("音乐律动", "Music"), fold & 2 != 0) {
+                    fold ^= 2;
+                }
+                if fold & 2 == 0 {
+                    for (i, (_, zh, en)) in crate::music::names().iter().enumerate() {
+                        let (hit, rect) = row(ui, tr(zh, en), self.pick == Pick::Music(i));
+                        if hit {
+                            pick = Some(Pick::Music(i));
+                        }
+                        if self.pick == Pick::Music(i) {
+                            selected_rect = Some(rect);
+                        }
                     }
                 }
 
@@ -1645,6 +2201,11 @@ impl App {
                     }
                 }
             });
+        if fold != self.rail_fold {
+            self.rail_fold = fold;
+            self.persist();
+        }
+
         if let Some(p) = pick {
             if p != self.pick {
                 self.pick = p;
@@ -1793,7 +2354,80 @@ impl App {
                             .color(MUTED),
                     );
                 }
+                if matches!(self.pick, Pick::Music(_)) {
+                    ui.add_space(8.0);
+                    let snap = crate::audio::current();
+                    let text = if let Some(e) = crate::audio::last_error() {
+                        format!("{} {e}", tr("抓不到系统声音：", "Audio capture failed: "))
+                    } else if !snap.live {
+                        tr("正在等待系统声音…", "Waiting for system audio…").to_string()
+                    } else {
+                        let dev = crate::audio::active_name().unwrap_or_default();
+                        let short: String = dev.chars().take(28).collect();
+                        format!(
+                            "{} {:.0}% → {:.0}% · {}",
+                            tr("系统音量", "System level"),
+                            snap.level * 100.0,
+                            self.smooth.level_for(self.react()) * 100.0,
+                            short
+                        )
+                    };
+                    ui.label(RichText::new(text).size(11.0).color(MUTED));
+                }
+                if !self.stream_owned && !matches!(self.pick, Pick::Music(_)) {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(tr(
+                            "开机守护进程正在驱动灯带；这里的改动会在 2 秒内热生效",
+                            "The boot daemon owns the strip; changes here apply within 2 s",
+                        ))
+                        .size(11.0)
+                        .color(MUTED),
+                    );
+                }
             });
+
+        // --- spectrum (music modes only) -------------------------------------
+        if matches!(self.pick, Pick::Music(_)) {
+            ui.add_space(16.0);
+            let before = (
+                self.spec_mode,
+                self.kick,
+                (self.level_smooth * 100.0) as u32,
+                (self.kick_smooth * 100.0) as u32,
+                (self.sens_ratio * 100.0) as u32,
+                (self.sens_floor * 100.0) as u32,
+            );
+            // Read the detector's numbers before borrowing the fields mutably.
+            let pulse = self.smooth.pulse();
+            let snap_now = crate::audio::current();
+            let flux = snap_now.odf;
+            let threshold = snap_now.gate;
+            spectrum_panel(
+                ui,
+                &snap_now,
+                &mut self.spec_mode,
+                &mut self.kick,
+                &mut self.level_smooth,
+                &mut self.kick_smooth,
+                &mut self.sens_ratio,
+                &mut self.sens_floor,
+                pulse,
+                flux,
+                threshold,
+            );
+            let after = (
+                self.spec_mode,
+                self.kick,
+                (self.level_smooth * 100.0) as u32,
+                (self.kick_smooth * 100.0) as u32,
+                (self.sens_ratio * 100.0) as u32,
+                (self.sens_floor * 100.0) as u32,
+            );
+            if before != after {
+                self.persist();
+            }
+        }
 
         ui.add_space(16.0);
 
@@ -1830,6 +2464,17 @@ impl App {
                         ui.add_space(2.0);
                         if segmented(ui, tr("副色", "Secondary"), self.editing_alt) {
                             self.select_alt(true);
+                        }
+                    } else if self.is_aurora() {
+                        ui.add_space(12.0);
+                        ui.label(RichText::new(tr("配色", "Palette")).size(11.0).color(MUTED));
+                        ui.add_space(8.0);
+                        for (i, (zh, en, _, _)) in AURORA.iter().enumerate() {
+                            if segmented(ui, tr(zh, en), self.aurora_scheme as usize == i) {
+                                self.aurora_scheme = i as u8;
+                                self.persist();
+                            }
+                            ui.add_space(2.0);
                         }
                     }
                     if self.sel_led.is_none() && !self.uses_color() {
@@ -1942,6 +2587,46 @@ impl App {
                             }
                         }
 
+                        ui.add_space(16.0);
+                        // Saved colours, above the built-in row: click applies,
+                        // right click forgets.
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(tr("自定义", "Saved")).size(11.0).color(MUTED));
+                            ui.add_space(10.0);
+                            let saved = self.presets.clone();
+                            let mut drop: Option<usize> = None;
+                            for (idx, c) in saved.iter().enumerate() {
+                                let resp = swatch(ui, [c.r, c.g, c.b]);
+                                if resp.clicked() {
+                                    self.set_color(*c);
+                                }
+                                if resp.secondary_clicked() {
+                                    drop = Some(idx);
+                                }
+                                ui.add_space(6.0);
+                            }
+                            if let Some(i) = drop {
+                                self.presets.remove(i);
+                                self.persist();
+                            }
+                            if saved.len() < MAX_PRESETS {
+                                let add = egui::Button::new(
+                                    RichText::new("+").size(14.0).color(MUTED),
+                                )
+                                .fill(raised())
+                                .corner_radius(CornerRadius::same(6))
+                                .min_size(Vec2::splat(24.0));
+                                if ui.add(add).on_hover_text(tr(
+                                    "保存当前颜色",
+                                    "Save current colour",
+                                )).clicked()
+                                {
+                                    let c = self.active_color();
+                                    self.presets.push(c);
+                                    self.persist();
+                                }
+                            }
+                        });
                         ui.add_space(16.0);
                         ui.label(RichText::new(tr("常用", "Presets")).size(11.0).color(MUTED));
                         ui.add_space(8.0);
@@ -2058,12 +2743,16 @@ impl App {
     }
 }
 
+/// Set by `--tray`: start with the window hidden, reachable from the tray icon.
+pub static START_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn launch() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1000.0, 760.0])
             .with_min_inner_size([900.0, 640.0])
             .with_icon(app_icon())
+            .with_visible(!START_HIDDEN.load(std::sync::atomic::Ordering::Relaxed))
             .with_title("aura-rs"),
         ..Default::default()
     };

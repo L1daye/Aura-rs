@@ -45,6 +45,17 @@ pub struct Defaults {
     /// Per-LED overrides: `rrggbb` pins that LED, `-` lets the animation drive
     /// it. One slot per LED, in strip order.
     pub perled: Option<String>,
+    /// Friendly name of the render endpoint to capture for music mode; empty
+    /// means follow the system default.
+    pub audio_device: Option<String>,
+    /// Spectrum panel state: `bars|line,lo,hi,followRange`.
+    pub spectrum: Option<String>,
+    /// Folded rail groups, bit0 = effects, bit1 = music.
+    pub rail_fold: Option<u8>,
+    /// Aurora palette index.
+    pub aurora: Option<u8>,
+    /// Saved colour swatches, hex triplets separated by commas.
+    pub presets: Option<String>,
 }
 
 impl Defaults {
@@ -79,6 +90,11 @@ pub fn load() -> Defaults {
                 "lang" => d.lang = val.parse().ok(),
                 "close_action" if !val.is_empty() => d.close_action = Some(val.to_string()),
                 "perled" if !val.is_empty() => d.perled = Some(val.to_string()),
+                "audio_device" => d.audio_device = Some(val.to_string()),
+                "spectrum" if !val.is_empty() => d.spectrum = Some(val.to_string()),
+                "rail_fold" => d.rail_fold = val.parse().ok(),
+                "aurora" => d.aurora = val.parse().ok(),
+                "presets" => d.presets = Some(val.to_string()),
                 _ => {}
             }
         }
@@ -100,12 +116,17 @@ pub fn save(d: &Defaults) -> Result<PathBuf, String> {
         d.speed.map(|v| format!("{v:.2}")).unwrap_or_default()
     );
     let text = format!(
-        "{text}theme={}\nfps={}\nlang={}\nclose_action={}\nperled={}\n",
+        "{text}theme={}\nfps={}\nlang={}\nclose_action={}\nperled={}\naudio_device={}\nspectrum={}\nrail_fold={}\naurora={}\npresets={}\n",
         d.theme.map(|v| v.to_string()).unwrap_or_default(),
         d.fps.map(|v| v.to_string()).unwrap_or_default(),
         d.lang.map(|v| v.to_string()).unwrap_or_default(),
         d.close_action.clone().unwrap_or_default(),
-        d.perled.clone().unwrap_or_default()
+        d.perled.clone().unwrap_or_default(),
+        d.audio_device.clone().unwrap_or_default(),
+        d.spectrum.clone().unwrap_or_default(),
+        d.rail_fold.map(|v| v.to_string()).unwrap_or_default(),
+        d.aurora.map(|v| v.to_string()).unwrap_or_default(),
+        d.presets.clone().unwrap_or_default()
     );
     let mut last = String::from("no candidate path");
     for path in candidates() {

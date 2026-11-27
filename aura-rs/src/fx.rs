@@ -280,30 +280,31 @@ impl Animation {
                     .collect()
             }
             Animation::Comet { c1, c2, cycles_per_sec } => {
-                let head = ((t * cycles_per_sec * count as f32) as usize) % count;
+                // The head has to be fractional. Moving it in whole-LED steps
+                // makes the comet jump one LED every cycle/count seconds, which
+                // reads as stutter however smooth the frame rate is.
+                let span = count as f32;
+                let head = (t * cycles_per_sec).rem_euclid(1.0) * span;
+                let tail = 6.0f32.min(span);
                 (0..count)
                     .map(|i| {
-                        let dist = (head + count - i) % count;
-                        let lvl = if dist < 6 {
-                            1.0 - dist as f32 / 6.0
-                        } else {
-                            0.0
-                        };
+                        let d = ring_dist(i as f32, head, span);
+                        let lvl = (1.0 - d / tail).max(0.0);
                         let mixed = mix(*c1, *c2, i as f32 / count as f32);
                         mixed.scale(lvl)
                     })
                     .collect()
             }
             Animation::Pulse { color, period, tail } => {
-                let pos = (t / period).fract() * (count + tail) as f32;
+                // Run the pulse from off one end to off the other. Wrapping the
+                // path at the strip edge made it vanish mid-air and pop back at
+                // full brightness, which is the hard seam at the loop point.
+                let span = (count + 2 * tail) as f32;
+                let pos = (t / period).fract() * span - *tail as f32;
                 (0..count)
                     .map(|i| {
                         let d = (pos - i as f32).abs();
-                        let lvl = if d < *tail as f32 {
-                            1.0 - d / *tail as f32
-                        } else {
-                            0.0
-                        };
+                        let lvl = (1.0 - d / *tail as f32).max(0.0);
                         color.scale(lvl)
                     })
                     .collect()

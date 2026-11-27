@@ -135,6 +135,19 @@ extern "system" {
 /// Read a REG_SZ value. Used for the SMBIOS strings Windows already
 /// parsed, so the GUI can name the board without pulling in WMI.
 pub fn registry_string(subkey: &str, value: &str) -> Option<String> {
+    const HKEY_LOCAL_MACHINE: usize = 0x8000_0002;
+    registry_string_at(HKEY_LOCAL_MACHINE, subkey, value)
+}
+
+/// The current user's hive. The autostart Run key lives under HKCU, so reading
+/// it through [registry_string] (HKLM) always came back empty — which silently
+/// pushed every autostart install down to the slower Startup-folder tier.
+fn registry_string_current_user(subkey: &str, value: &str) -> Option<String> {
+    const HKEY_CURRENT_USER: usize = 0x8000_0001;
+    registry_string_at(HKEY_CURRENT_USER, subkey, value)
+}
+
+fn registry_string_at(root: usize, subkey: &str, value: &str) -> Option<String> {
     #[link(name = "advapi32")]
     extern "system" {
         fn RegGetValueW(
@@ -147,7 +160,6 @@ pub fn registry_string(subkey: &str, value: &str) -> Option<String> {
             cb: *mut u32,
         ) -> i32;
     }
-    const HKEY_LOCAL_MACHINE: usize = 0x8000_0002;
     const RRF_RT_REG_SZ: u32 = 0x0000_0002;
 
     let sk = wide(subkey);
@@ -156,7 +168,7 @@ pub fn registry_string(subkey: &str, value: &str) -> Option<String> {
     let mut cb = (buf.len() * 2) as u32;
     let rc = unsafe {
         RegGetValueW(
-            HKEY_LOCAL_MACHINE,
+            root,
             sk.as_ptr(),
             v.as_ptr(),
             RRF_RT_REG_SZ,
@@ -229,16 +241,20 @@ extern "system" {
 }
 
 fn run_key_present() -> bool {
-    registry_string(RUN_KEY, RUN_VALUE).is_some()
+    registry_string_current_user(RUN_KEY, RUN_VALUE).is_some()
 }
 
 fn run_key_write() -> bool {
     const HKEY_CURRENT_USER: usize = 0x8000_0001;
     const REG_SZ: u32 = 1;
-    let exe = std::env::current_exe()
+    let wscript = std::env::var("SystemRoot")
+        .map(|r| format!("{r}\\System32\\wscript.exe"))
+        .unwrap_or_else(|_| "wscript.exe".to_string());
+    let vbs = launcher_vbs()
         .map(|p| p.display().to_string())
         .unwrap_or_default();
-    let cmd = wide(&format!("\"{exe}\" daemon"));
+    // Through the shim, so the app gets no console window.
+    let cmd = wide(&format!("\"{wscript}\" \"{vbs}\""));
     let sk = wide(RUN_KEY);
     let v = wide(RUN_VALUE);
     let cb = (cmd.len() * 2) as u32;
@@ -293,8 +309,144 @@ fn task_present() -> bool {
     schtasks(&["/Query", "/TN", TASK_NAME])
 }
 
-/// `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\aura-rs.cmd`
-fn startup_cmd() -> Option<std::path::PathBuf> {
+const BOOT_TASK: &str = "aura-rs-boot";
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateMutexW(sa: *mut core::ffi::c_void, owner: i32, name: *const u16) -> HANDLE;
+    fn OpenMutexW(access: u32, inherit: i32, name: *const u16) -> HANDLE;
+}
+
+#[repr(C)]
+struct SecurityAttributes {
+    n_length: u32,
+    descriptor: *mut core::ffi::c_void,
+    inherit: i32,
+}
+
+#[link(name = "advapi32")]
+extern "system" {
+    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        sddl: *const u16,
+        revision: u32,
+        out: *mut *mut core::ffi::c_void,
+        size: *mut u32,
+    ) -> i32;
+}
+
+/// Take ownership of the LED stream for this process's lifetime.
+///
+/// The handle is deliberately leaked: closing it would release the name, and
+/// the name is what tells a later GUI that a boot-time daemon already drives
+/// the lights. `Global\` so it works across sessions, and the DACL has to let
+/// an ordinary user *open* it — an object created by SYSTEM is otherwise
+/// invisible to the desktop session, and the GUI would stream on top of the
+/// daemon and make the strip stutter.
+pub fn claim_stream_owner() {
+    let name = wide("Global\\aura-rs-stream");
+    // D:(A;;GA;;;WD) — full access for Everyone.
+    let sddl = wide("D:(A;;GA;;;WD)");
+    unsafe {
+        let mut sd: *mut core::ffi::c_void = core::ptr::null_mut();
+        let mut size = 0u32;
+        let ok = ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            1,
+            &mut sd,
+            &mut size,
+        );
+        let sa = SecurityAttributes {
+            n_length: core::mem::size_of::<SecurityAttributes>() as u32,
+            descriptor: if ok != 0 { sd } else { core::ptr::null_mut() },
+            inherit: 0,
+        };
+        let h = CreateMutexW(
+            if ok != 0 {
+                &sa as *const _ as *mut core::ffi::c_void
+            } else {
+                core::ptr::null_mut()
+            },
+            0,
+            name.as_ptr(),
+        );
+        if !h.is_null() {
+            core::mem::forget(h);
+        }
+    }
+}
+
+/// True when another process (normally the boot daemon) already streams.
+pub fn stream_owner_present() -> bool {
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    let name = wide("Global\\aura-rs-stream");
+    unsafe {
+        let h = OpenMutexW(SYNCHRONIZE, 0, name.as_ptr());
+        if h.is_null() {
+            false
+        } else {
+            CloseHandle(h);
+            true
+        }
+    }
+}
+
+/// The daemon running as SYSTEM must be told where the user's defaults live.
+fn user_defaults_path() -> String {
+    std::env::var_os("LOCALAPPDATA")
+        .map(|d| {
+            let mut p = std::path::PathBuf::from(d);
+            p.push("aura-rs");
+            p.push("defaults.txt");
+            p.display().to_string()
+        })
+        .unwrap_or_default()
+}
+
+/// Is the boot-time (pre-logon) task registered?
+pub fn boot_start_present() -> bool {
+    schtasks(&["/Query", "/TN", BOOT_TASK])
+}
+
+/// Register or remove the boot-time task.
+///
+/// `ONSTART` + `SYSTEM` is the only way to light the board before anyone logs
+/// in. It needs elevation, so the UI reports the failure instead of retrying.
+pub fn set_boot_start(enable: bool) -> bool {
+    if let Ok(mut g) = AUTOSTART_ERROR.lock() {
+        *g = None;
+    }
+    if enable {
+        let exe = std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let cfg = user_defaults_path();
+        let tr = format!("\"{exe}\" daemon --config \"{cfg}\"");
+        let ok = schtasks(&[
+            "/Create",
+            "/TN",
+            BOOT_TASK,
+            "/TR",
+            &tr,
+            "/SC",
+            "ONSTART",
+            "/RU",
+            "SYSTEM",
+            "/RL",
+            "HIGHEST",
+            "/F",
+        ]);
+        if !ok {
+            note("创建开机任务失败（需要管理员权限）".to_string());
+        }
+        ok && boot_start_present()
+    } else {
+        schtasks(&["/Delete", "/TN", BOOT_TASK, "/F"]);
+        !boot_start_present()
+    }
+}
+
+/// `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\<name>`
+fn startup_folder(name: &str) -> Option<std::path::PathBuf> {
     let appdata = std::env::var_os("APPDATA")?;
     let mut p = std::path::PathBuf::from(appdata);
     p.push("Microsoft");
@@ -302,44 +454,102 @@ fn startup_cmd() -> Option<std::path::PathBuf> {
     p.push("Start Menu");
     p.push("Programs");
     p.push("Startup");
-    p.push("aura-rs.cmd");
+    p.push(name);
     Some(p)
 }
 
-fn startup_write() -> bool {
-    let Some(path) = startup_cmd() else { return false };
+/// `%LOCALAPPDATA%\aura-rs\launch.vbs` — the silent shim the Run key points at.
+///
+/// `wscript.exe` is a GUI-subsystem binary, so the app it starts gets no
+/// console window at all. The Startup folder is only a fallback: Explorer runs
+/// its entries long after logon (measured ~28 s), while the Run key fires
+/// within a second or two.
+fn launcher_vbs() -> Option<std::path::PathBuf> {
+    let local = std::env::var_os("LOCALAPPDATA")?;
+    let mut p = std::path::PathBuf::from(local);
+    p.push("aura-rs");
+    p.push("launch.vbs");
+    Some(p)
+}
+
+fn launcher_body() -> String {
     let exe = std::env::current_exe()
         .map(|p| p.display().to_string())
         .unwrap_or_default();
-    let body = format!("@echo off\r\nstart \"\" \"{exe}\" daemon\r\n");
-    match std::fs::write(&path, body) {
+    let marker = std::env::var_os("LOCALAPPDATA")
+        .map(|d| {
+            let mut p = std::path::PathBuf::from(d);
+            p.push("aura-rs");
+            p.push("startup.txt");
+            p.display().to_string()
+        })
+        .unwrap_or_default();
+    // `--tray` starts the GUI with its window hidden: the tray icon is how the
+    // user reaches it, and the GUI streams the lights just like the daemon.
+    // 0 = hidden window, False = do not wait.
+    format!(
+        "Set s = CreateObject(\"WScript.Shell\")\r\n\
+         On Error Resume Next\r\n\
+         CreateObject(\"Scripting.FileSystemObject\").CreateTextFile(\"{marker}\", True).WriteLine \"launched \" & Now\r\n\
+         s.Run \"\"\"{exe}\"\" --tray\", 0, False\r\n"
+    )
+}
+
+fn launcher_write() -> bool {
+    let Some(path) = launcher_vbs() else { return false };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    match std::fs::write(&path, launcher_body()) {
         Ok(()) => path.exists(),
         Err(e) => {
-            note(format!("启动文件夹写入失败: {e}"));
+            note(format!("启动脚本写入失败: {e}"));
             false
         }
     }
 }
 
+/// Fallback tier: the same shim copied into the Startup folder.
+fn startup_write() -> bool {
+    let Some(path) = startup_folder("aura-rs.vbs") else { return false };
+    let ok = match std::fs::write(&path, launcher_body()) {
+        Ok(()) => path.exists(),
+        Err(e) => {
+            note(format!("启动文件夹写入失败: {e}"));
+            false
+        }
+    };
+    ok
+}
+
 fn startup_present() -> bool {
-    startup_cmd().map(|p| p.exists()).unwrap_or(false)
+    ["aura-rs.vbs", "aura-rs.cmd"]
+        .iter()
+        .filter_map(|n| startup_folder(n))
+        .any(|p| p.exists())
 }
 
 fn startup_remove() {
-    if let Some(p) = startup_cmd() {
+    for p in ["aura-rs.vbs", "aura-rs.cmd"]
+        .iter()
+        .filter_map(|n| startup_folder(n))
+        .chain(launcher_vbs())
+    {
         let _ = std::fs::remove_file(p);
     }
 }
 
 /// Which mechanism actually took, with the path, so the UI can prove it.
 pub fn autostart_detail() -> String {
-    if let Some(p) = startup_cmd() {
-        if p.exists() {
-            return format!("启动文件夹 {}", p.display());
-        }
-    }
     if run_key_present() {
-        return "注册表 Run 键".to_string();
+        return "注册表 Run 键（登录即启动）".to_string();
+    }
+    for name in ["aura-rs.vbs", "aura-rs.cmd"] {
+        if let Some(p) = startup_folder(name) {
+            if p.exists() {
+                return format!("启动文件夹 {}", p.display());
+            }
+        }
     }
     if task_present() {
         return "计划任务 aura-rs".to_string();
@@ -349,7 +559,7 @@ pub fn autostart_detail() -> String {
 
 /// Autostart state, whichever mechanism took.
 pub fn autostart_enabled() -> bool {
-    startup_present() || run_key_present() || task_present()
+    run_key_present() || startup_present() || task_present()
 }
 
 /// Register or remove autostart.
@@ -364,10 +574,20 @@ pub fn set_autostart(enable: bool) -> bool {
         *g = None;
     }
     if enable {
-        if startup_write() {
+        // Run key first: it fires within a second or two of logon, where the
+        // Startup folder is handled by Explorer much later (~28 s measured).
+        let shim = launcher_write();
+        if run_key_write() && run_key_present() {
+            // Retire the older Startup-folder entries so the app cannot start
+            // twice.
+            for name in ["aura-rs.vbs", "aura-rs.cmd"] {
+                if let Some(p) = startup_folder(name) {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
             return true;
         }
-        if run_key_write() && run_key_present() {
+        if shim && startup_write() && startup_present() {
             return true;
         }
         if schtasks(&[

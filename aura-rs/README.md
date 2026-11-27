@@ -1,66 +1,38 @@
-# aura-rs
+# aura-rs — 开发者说明
 
-ASUS Aura 主板灯控的 Rust 重实现。直接使用控制器自带的 HID 协议，
-不依赖任何 ASUS 组件，也不需要 `LightingService` 运行。
+面向改代码的人。使用说明看 [仓库根目录的 README](../README.md)。
 
-目标设备：`USB\VID_0B05&PID_19AF`（AURA LED Controller，HID 接口 `MI_02`）
+目标设备：`USB\VID_0B05&PID_19AF`（AURA LED Controller，HID 接口 `MI_02`）。
 
 ## 构建
 
 ```powershell
-cargo build --release
-# 产物: target\release\aura-rs.exe
+cargo build --release --bin aura
+# 产物: target\release\aura.exe
 ```
 
-## 命令
+需要 MSVC 工具链。`.cargo/config.toml` 里开了 `+crt-static`，删掉后 exe 会依赖 `vcruntime140.dll`。
+
+**产物名必须是 `aura.exe`**：`scripts/*.ps1` 里写死的就是这个名字，改名会在运行期直接抛错。
+
+版本号在两处，必须一起改：`Cargo.toml` 的 `version`，以及 `assets/app.rc` 的
+`FILEVERSION` / `PRODUCTVERSION`（四段数字）和 `FileVersion` / `ProductVersion`（字符串）。
+只改字符串不改四段数字，资源管理器属性页仍显示旧版本。
+
+## 模块
 
 ```
-aura-rs list                                     列出 0B05:* 控制器
-aura-rs info                                     固件版本 / 能力表 / 分区布局
-aura-rs firmware                                 只读固件串
-aura-rs use 2 --leds 30                          记住默认分区与灯带长度
-aura-rs static ff0000                            单色填充（走默认分区）
-aura-rs direct ff0000,00ff00,0000ff              逐个 LED 指定颜色
-aura-rs effect rainbow                           交给固件跑内置效果
-aura-rs demo comet --secs 10                     软件动画逐帧推送
-aura-rs demo bounce / collide / dual             短灯带专用动画（8 颗效果更好）
-aura-rs blink --times 5                          闪一下，用来确认分区对应哪块灯
-aura-rs off                                      全灭
-aura-rs effects                                  列出全部效果名
-```
-
-`--zone` 省略时按 `显式参数 → 保存的默认 → 第一个 ARGB 分区` 依次解析；
-默认值存在可执行文件旁的 `aura-rs.defaults.txt`（或 `%LOCALAPPDATA%\aura-rs\defaults.txt`，
-可用 `AURA_CONFIG` 环境变量覆盖）。
-
-> **注意**：能力表里的 ARGB 通道数是控制器固件上限，不等于主板实际布线。
-> 本机 PRIME B650M-K 报 3 路、实际只接了 zone 2 一路，用 `aura-rs walk --zone N` 逐颗点亮、
-> `aura-rs blink --zone N` 逐路确认后再 `use` 记住。
->
-> 经 hub 接多把风扇时，若 `walk` 发现只有前 8 颗有响应，说明该路实际长度就是 8，
-> 且 hub 是**广播**式（每把风扇显示同一段图案，无法单独寻址某一把扇子）。
-
-`--zone` 取自 `aura-rs info` 的分区编号；ARGB 灯带长度固件不探测，用 `--leds` 指定。
-
-## 与厂商服务共存
-
-`LightingService` 会周期性重放自己的 profile，覆盖手动设置。要稳定控制：
-
-```powershell
-Stop-Service LightingService      # 需要管理员
-# ... 使用 aura-rs ...
-Start-Service LightingService
-```
-
-## 架构
-
-```
-main.rs   CLI 编排
-  ├── device.rs  控制器模型：握手、分区推导、命令发射
+main.rs    单 exe 三模式：无参数开界面 / --tray 隐藏窗口 / 其余走 CLI
+  ├── cli.rs       命令行与守护进程
+  ├── gui.rs       egui 控制台（两页式：主页面 / 设置）
+  ├── config.rs    key=value 默认值，GUI、CLI、守护进程共用
+  ├── device.rs    控制器模型：握手、分区推导、命令发射
   │     ├── proto.rs  65 字节报文 / 能力表 / 效果枚举
   │     └── hid.rs    SetupAPI 枚举 + WriteFile/ReadFile
-  │           └── ffi.rs  Win32 FFI 声明
-  └── fx.rs      软件灯效引擎（呼吸/彩虹/追逐/彗星/脉冲）
+  │           └── ffi.rs  Win32 FFI：HID、注册表、自启、互斥体
+  ├── fx.rs        软件灯效引擎：22 个动画逐帧生成 RGB
+  ├── music.rs     音乐律动：把分析结果渲染成灯帧
+  └── audio.rs     WASAPI loopback 采集 + SuperFlux 起音检测
 ```
 
 ## 协议速查
@@ -74,43 +46,50 @@ main.rs   CLI 编排
 | `EC 35 ch 00 00 FF` | 把通道切进直连模式，**不发这包直连数据无效**；只在进入时发一次，逐帧重发会频闪 |
 | `EC 40 ch off cnt RGB…` | 直连逐 LED，末包 `ch\|=0x80`，每包 ≤20 颗 |
 | `EC 35 ch 00 00 mode` | 效果选择 |
-| `EC 36 hi lo 00 R G B` | 效果配色 |
+| `EC 36 hi lo 00 R G B` | 效果配色，**通道掩码恒为 `0x0001`**，不要跟着灯珠数放大 |
 | `EC 3F 55` | 提交，真正生效 |
 | `EC 52 53 00 01` | 初始化 |
 
 配置表偏移：`0x02` ARGB 通道数、`0x1B` 板载 LED 数、`0x1D` 12V RGB 接口数。
 
-完整逆向记录见 `../REPORT.md`。
+> 能力表里的 ARGB 通道数是固件上限，不等于实际布线。本机 PRIME B650M-K 报 3 路、
+> 实际只接了 zone 2。用 `aura walk` 逐颗点亮、`aura blink` 逐路确认后 `aura use` 记住。
+>
+> 经 hub 接多把风扇时，若 `walk` 发现只有前 8 颗响应，说明该路实际长度就是 8，
+> 且 hub 是**广播**式（每把风扇显示同一段图案，无法单独寻址某一把）。
 
-
+完整逆向记录见 [../REPORT.md](../REPORT.md)。
 
 ## 灯效
 
-两层，共 39 个：
+两层，共 42 个名称。
 
-**软件动画（19 个，逐帧推流）**
+**软件动画（22 个，逐帧推流）** — `names()` 里的顺序就是侧栏顺序：
 
-| 名称 | 效果 |
-|---|---|
-| `static` | 常量 |
-| `breathing` | 呼吸 |
-| `pulse` | 脉冲 |
-| `heartbeat` | 心跳（双跳） |
-| `breathe-gradient` | 渐变呼吸（沿条渐变 + 明暗呼吸） |
-| `candle` | 烛光（暖色抖动） |
-| `chase` | 追逐 |
-| `bounce` | 弹跳（彗星来回） |
-| `radar` | 扫描（高斯光带扫过） |
-| `meter` | 电平（填满后回落） |
-| `collide` | 对冲（两端相撞混色） |
-| `dual` | 双色（互差 180°） |
-| `comet` | 彗星 |
-| `sparkle` | 星火（确定性随机闪） |
-| `wave` | 海浪（行进正弦 + 色相偏移） |
-| `aurora` | 极光（低饱和多色漂移） |
-| `rainbow` | 色环 |
-| `spectrum-cycle` | 色轮 |
-| `off` | 熄灭 |
+| 名称 | 效果 | 双色 |
+|---|---|---|
+| `static` | 常量 | |
+| `breathing` | 呼吸 | |
+| `pulse` | 脉冲（光块沿条行进） | |
+| `heartbeat` | 心跳（双跳） | |
+| `breathe-gradient` | 渐变呼吸 | ✓ |
+| `candle` | 烛光（暖色抖动） | |
+| `zipper` | 拉链 | ✓ |
+| `orbit` | 环绕 | ✓ |
+| `breathe-dual` | 双呼吸（隔颗交替） | ✓ |
+| `stack` | 堆叠（填满回落） | ✓ |
+| `chase` | 追逐 | |
+| `bounce` | 弹跳（彗星来回） | |
+| `radar` | 扫描（高斯光带扫过） | |
+| `meter` | 电平（填满后回落） | |
+| `collide` | 对冲（两端相撞混色） | ✓ |
+| `dual` | 双色（互差 180°） | ✓ |
+| `comet` | 彗星 | ✓ |
+| `sparkle` | 星火（确定性随机闪） | |
+| `wave` | 海浪（行进正弦 + 色相偏移） | ✓ |
+| `aurora` | 极光（四套固定配色，不跟主副色） | |
+| `rainbow` | 色环 | |
+| `spectrum-cycle` | 色轮 | |
 
 **固件效果（20 个，控制器内执行，只发一条 `EC 35` 命令）**
 
@@ -119,60 +98,70 @@ main.rs   CLI 编排
 `rainbow-pulse` `random-flicker` `music` `gentle-transition` `wave-propagation`
 `wave-propagation-pause` `red-pulse` `direct`
 
-命令行里固件效果加 `fw:` 前缀：
+命令行里固件效果加 `fw:` 前缀，音乐加 `music:`：
 
 ```powershell
-aura anim fw:wave        # 用固件里的波浪
-aura anim aurora         # 用软件动画
-aura effects             # 列出全部
+aura anim fw:wave               # 固件里的波浪
+aura anim aurora                # 软件动画
+aura anim music:music-spectrum  # 音乐律动
+aura effects                    # 列出全部
 ```
 
-## 图形界面
+## 音乐律动
+
+`audio.rs` 在采集线程里完成全部信号处理，`music.rs` 只负责把结果画成灯帧。
+
+- **采集**：WASAPI loopback。要用 Render 设备上的 client，却以 `Direction::Capture` 初始化，
+  写成 Render 会被拒 `AUDCLNT_EASY90003`（`AUDCLNT_E_WRONG_ENDPOINT_TYPE`）；格式固定成
+  32 位 float / 48 kHz / 双声道并开 autoconvert。
+- **分析**：1024 点窗先乘 Hann 窗再做 512 段对数 Goertzel（40 Hz–12 kHz）。
+  矩形窗的泄漏会让每个频段帧间乱跳，下游怎么平滑都只是在抄抖动。
+  为省 CPU，每两个窗才分析一次。
+- **起音**：SuperFlux（对数压缩 + 频率方向最大值滤波 + 自适应门限），按窗率在采集线程里算。
+  界面只监听一个自增计数器 `onset_seq`，一帧最多响应一次——放到界面循环里算会重复计数或漏计。
+- **门限**：`均值 × 倍数 + 地板`，两个参数由 GUI 的滑块通过原子量写入。
+
+## 自启与流所有权
+
+两级，互不排斥：
+
+| 方式 | 触发 | 身份 | 权限 |
+|---|---|---|---|
+| 注册表 Run 键 | 登录后 | 当前用户 | 无 |
+| 计划任务 `ONSTART` | 开机，不等登录 | SYSTEM | 管理员 |
+
+要点：
+
+- Run 键必须从 **HKCU** 读。`registry_string` 默认读 HKLM，用错酒库会让这一级永远误判失败，
+  静默跌回慢 28 秒的启动文件夹。
+- 登录级走 `wscript` + `.vbs`（GUI 子系统，无控制台窗口），脚本放 `LOCALAPPDATA` 而不是启动文件夹。
+- 开机任务跑 `daemon --config <用户配置>`：SYSTEM 身份下 `LOCALAPPDATA` 不是用户的，
+  必须显式传路径；日志也跟着配置目录走。
+- 两个进程用 `Global\aura-rs-stream` 互斥体协调：守护进程持有，界面每 2 秒检查，
+  被占用就不推帧。**互斥体必须带 Everyone 的 DACL**，否则普通用户打不开、界面会误判。
+- GUI 在音乐模式下无论谁持有都推帧——session 0 抓不到用户的声音。
+
+打包后要用 `icacls /setintegritylevel Medium`，低完整性下写 AppData / HKCU / 计划任务全是 `os error 5`。
+
+## 配置
+
+`%LOCALAPPDATA%\aura-rs\defaults.txt`，纯文本 `key=value`，18 个键。
+查找顺序：`AURA_CONFIG` → `LOCALAPPDATA` → exe 目录 → 当前目录，命中第一个就停。
+
+新增键必须同时改 `load` 与 `save` 两处 `format!`，以及 GUI 的 `persist`，漏一处就静默丢值。
+
+## 与厂商服务共存
+
+`LightingService` 会周期性重放自己的 profile，覆盖手动设置。要稳定控制：
 
 ```powershell
-cargo build --release --bin aura-gui
-.\target\release\aura-gui.exe
+Stop-Service LightingService      # 需要管理员
+# ... 使用 aura ...
+Start-Service LightingService
 ```
 
-左栏选灯效，主区是 8 颗灯的实时预览和调色盘：
+或者直接用 `scripts/install-daemon.ps1` 让它彻底接管（可逆，卸载脚本负责还原）。
 
-- HSV 画布（拖拽取色）+ 竖直色相条
-- 当前色块 + 十六进制输入
-- **RGB / HSV 两组通道滑杆**，可切换；每条都有 0–255 / 0–359 / 0–100 的数值框，
-  可以直接输入精确值，也可以点轨道跳转
-- 八个常用色
-底部 mono 行回显当前真实发出的 HID 报文。
+## 界面设计
 
-两种工作方式自动切换：
-
-- 能打开控制器（厂商服务已停、守护进程未运行）→ 自己逐帧驱动，状态显示「直连」
-- 设备被占用 → 退化为设置面板，把选择写进 `aura-rs.defaults.txt`，守护进程 2 秒内应用
-
-界面设计遵循 unslop 流程（unslop by Damir Sokolovsky, @heydamir, CC BY 4.0）。
-
-## 守护进程（接管灯光）
-
-本机只有一路 Aura 设备（`0B05:19AF`），`LightingService` 没有别的用途，
-因此可以让 aura-rs 常驻并取代它：开机自启、动画持续播放、改动画不需要重启。
-
-```powershell
-# 需要管理员
-.\scripts\install-daemon.ps1          # 禁用 LightingService + 注册登录自启 + 立即启动
-
-.\target\release\aura-rs.exe anim bounce           # 切换动画（2 秒内生效）
-.\target\release\aura-rs.exe anim collide --color ff3300
-.\target\release\aura-rs.exe anim                  # 查看当前设置
-
-.\scripts\uninstall-daemon.ps1        # 还原：删任务 + 恢复 LightingService
-```
-
-守护进程的行为：
-
-- 每 2 秒重读 `aura-rs.defaults.txt`，动画与颜色热切换
-- 写入失败（睡眠唤醒、设备复位、被别的进程抢占）自动重连，不退出
-- 重连后会重新做一次 `0x35 … FF` 直连握手，因此唤醒后灯不会卡在旧状态
-
-参数：`aura-rs daemon --fps 60`（默认 30）。
-
-
-
+遵循 unslop 流程（unslop by Damir Sokolovsky, @heydamir, CC BY 4.0）。
