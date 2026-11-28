@@ -523,6 +523,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 static STREAM_ENABLED: AtomicBool = AtomicBool::new(false);
 /// True once that thread has been spawned.
 static STREAM_THREAD: AtomicBool = AtomicBool::new(false);
+/// True while this process holds the controller and writes to it.
+static DEVICE_OK: AtomicBool = AtomicBool::new(false);
+
+pub fn has_device() -> bool {
+    DEVICE_OK.load(Ordering::Relaxed)
+}
 
 /// Start the background streamer. It opens the controller immediately and then
 /// idles until enabled, so taking over costs one frame instead of a device open.
@@ -559,9 +565,9 @@ fn run_daemon(fps: u64) -> Result<(), String> {
     let mut music_mode: Option<usize> = None;
     let mut smooth = crate::music::Smoother::default();
     let mut react = crate::music::React::default();
-    // The window renders through ender(), which scales time by speed and applies
-    // saturation/brightness. Rendering raw here made the two writers disagree on
-    // phase, so every handover jumped.
+    // The window renders through render(), which scales time by speed and
+    // applies saturation/brightness. Rendering raw here would make the two
+    // writers disagree on phase.
     let mut mods = crate::fx::Mods::default();
     // Start already overdue: the first pass must load the configuration, or the
     // strip spends the first two seconds painting black frames.
@@ -649,6 +655,7 @@ fn run_daemon(fps: u64) -> Result<(), String> {
             match find_controller(None) {
                 Ok(c) => {
                     say(&format!("controller connected ({} zones)", c.zones.len()));
+                    DEVICE_OK.store(true, Ordering::Relaxed);
                     ctl = Some(c);
                 }
                 Err(e) => {
@@ -717,9 +724,6 @@ fn run_daemon(fps: u64) -> Result<(), String> {
             ),
             None => anim.render(start.elapsed().as_secs_f32(), leds, mods),
         };
-        // Gate only the write. Skipping the whole iteration froze the animation
-        // phase and the envelope, so taking over jumped the strip and read as a
-        // refresh. Render continuously, write only while we own the strip.
         if !STREAM_ENABLED.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(4));
             continue;

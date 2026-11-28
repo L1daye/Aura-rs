@@ -487,10 +487,11 @@ impl App {
             Rgb::from_hsv(h2 + 180.0, s2.max(0.55), v2.max(0.55))
         });
 
-        let link = match open_controller(d.zone.unwrap_or(2)) {
-            Ok((ctl, _, direct_ch)) => Link::Direct { ctl, direct_ch },
-            Err(e) => Link::ConfigOnly(e),
-        };
+        // The background thread owns the controller for the life of the process.
+        // Opening it here as well re-inits the channel (init + capability read +
+        // direct-mode handshake), which visibly resets the strip — that was the
+        // flash every time the window came back.
+        let link = Link::ConfigOnly(String::new());
 
         let leds = d.leds.unwrap_or(8).max(1);
         // Overrides from the file. A `-` slot means "let the animation drive
@@ -1798,52 +1799,10 @@ impl eframe::App for App {
             self.stream_owned = !crate::ffi::stream_owner_present();
         }
 
-        // A hidden or minimised window gets no repaints on Windows, so the strip
-        // is handed to the background thread while we are out of sight. It holds
-        // its own handle from startup, so taking over costs a frame, not a
-        // device open — that gap used to flash the strip to its default state.
-        {
-            let minimised = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
-            let hidden = minimised || self.tray_hidden;
-            if hidden != self.stream_hidden {
-                if hidden {
-                    self.stream_hidden = true;
-                    crate::cli::set_stream_enabled(true);
-                } else {
-                    crate::cli::set_stream_enabled(false);
-                    self.stream_hidden = false;
-                }
-            }
-        }
+        // The background thread is the only writer: no handover, so nothing can
+        // jump, and the strip keeps running whether the window is up or not.
+        crate::cli::set_stream_enabled(true);
 
-        // Music needs this session's audio device, which the boot daemon cannot
-        // reach; in that mode the GUI drives even if the daemon owns the stream.
-        let drive = (self.stream_owned || matches!(self.pick, Pick::Music(_)))
-            && !self.stream_hidden;
-        if drive {
-        if let Link::Direct { ctl, .. } = &self.link {
-            let zone_idx = self.zone_idx;
-            if let Pick::Fw(i) = self.pick {
-                // One command puts the channel into that firmware effect.
-                if self.fw_sent != Some(i) {
-                    if let (Some(z), Some((name, _))) =
-                        (ctl.zones.get(zone_idx).cloned(), Effect::all().get(i))
-                    {
-                        if let Some(e) = Effect::from_name(name) {
-                            let _ = ctl.send_effect(&z, e, self.color, self.leds);
-                        }
-                    }
-                    self.fw_sent = Some(i);
-                }
-            } else if self.last_send.elapsed() >= Duration::from_millis(1000 / self.fps) {
-                if let Some(z) = ctl.zones.get(zone_idx).cloned() {
-                    let frame = self.frame_colors();
-                    let _ = ctl.send_direct(&z, &frame);
-                }
-                self.last_send = Instant::now();
-            }
-        }
-        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
