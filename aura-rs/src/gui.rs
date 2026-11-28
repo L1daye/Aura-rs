@@ -2279,6 +2279,7 @@ impl App {
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(Margin::same(8))
                     .show(ui, |ui| {
+                        ui.set_min_height(24.0);
                         ui.horizontal(|ui| {
                             if segmented_w(ui, "English", lang() == 1, 62.0) && lang() != 1 {
                                 LANG.store(1, std::sync::atomic::Ordering::Relaxed);
@@ -2298,6 +2299,7 @@ impl App {
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(Margin::same(8))
                     .show(ui, |ui| {
+                        ui.set_min_height(24.0);
                         ui.horizontal(|ui| {
                             // The bar lays children out right-to-left, so the
                             // widgets go in reverse to read 帧率 60 120.
