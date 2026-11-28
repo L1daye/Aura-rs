@@ -559,6 +559,10 @@ fn run_daemon(fps: u64) -> Result<(), String> {
     let mut music_mode: Option<usize> = None;
     let mut smooth = crate::music::Smoother::default();
     let mut react = crate::music::React::default();
+    // The window renders through ender(), which scales time by speed and applies
+    // saturation/brightness. Rendering raw here made the two writers disagree on
+    // phase, so every handover jumped.
+    let mut mods = crate::fx::Mods::default();
     // Start already overdue: the first pass must load the configuration, or the
     // strip spends the first two seconds painting black frames.
     let mut last_sent = Instant::now();
@@ -602,6 +606,15 @@ fn run_daemon(fps: u64) -> Result<(), String> {
                     let floor = f[5].trim().parse::<u32>().unwrap_or(50).min(100) as f32 / 100.0;
                     crate::audio::set_sensitivity(ratio, floor);
                 }
+            }
+            if let Some(v) = d.saturation {
+                mods.saturation = v;
+            }
+            if let Some(v) = d.brightness {
+                mods.brightness = v;
+            }
+            if let Some(v) = d.speed {
+                mods.speed = v.max(0.05);
             }
             let wanted = d.anim.unwrap_or_else(|| "off".into());
             if wanted != anim_name {
@@ -702,7 +715,7 @@ fn run_daemon(fps: u64) -> Result<(), String> {
                 leds,
                 react,
             ),
-            None => anim.frame(start.elapsed().as_secs_f32(), leds),
+            None => anim.render(start.elapsed().as_secs_f32(), leds, mods),
         };
         // Gate only the write. Skipping the whole iteration froze the animation
         // phase and the envelope, so taking over jumped the strip and read as a
