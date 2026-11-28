@@ -2271,7 +2271,9 @@ impl App {
         // --- top bar: language switch ----------------------------------------
         // --- top bar: whole-app settings --------------------------------------
         ui.horizontal(|ui| {
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+            // Top-aligned, not centred: with equal-height frames centring rounds
+            // each one's offset independently and leaves a one-pixel step.
+            ui.with_layout(egui::Layout::right_to_left(Align::Min), |ui| {
                 // Two sibling blocks with identical framing, so the language
                 // switch and the frame rate read as one row of equals.
                 egui::Frame::NONE
