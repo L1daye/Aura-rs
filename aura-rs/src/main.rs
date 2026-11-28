@@ -27,6 +27,8 @@ fn main() {
             return;
         }
         // The strip is driven from here once the window stops being repainted.
+        // Tell any boot daemon that this session drives the strip now.
+        aura_rs::ffi::claim_session_driver();
         aura_rs::cli::start_stream();
         if let Err(e) = aura_rs::gui::launch() {
             // Nothing to write to once the console is hidden.

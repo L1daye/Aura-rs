@@ -525,6 +525,10 @@ static STREAM_ENABLED: AtomicBool = AtomicBool::new(false);
 static STREAM_THREAD: AtomicBool = AtomicBool::new(false);
 /// True while this process holds the controller and writes to it.
 static DEVICE_OK: AtomicBool = AtomicBool::new(false);
+/// True only for the thread embedded in the GUI. A standalone daemon ignores the
+/// gate below — it has no window to compete with, and gating it left the board
+/// dark until the desktop app started.
+static IS_EMBEDDED: AtomicBool = AtomicBool::new(false);
 
 pub fn has_device() -> bool {
     DEVICE_OK.load(Ordering::Relaxed)
@@ -534,6 +538,7 @@ pub fn has_device() -> bool {
 /// idles until enabled, so taking over costs one frame instead of a device open.
 pub fn start_stream() {
     let fps = load_defaults().fps.unwrap_or(60);
+    IS_EMBEDDED.store(true, Ordering::SeqCst);
     if STREAM_THREAD.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -724,7 +729,14 @@ fn run_daemon(fps: u64) -> Result<(), String> {
             ),
             None => anim.render(start.elapsed().as_secs_f32(), leds, mods),
         };
-        if !STREAM_ENABLED.load(Ordering::SeqCst) {
+        // Only the embedded thread obeys the GUI's gate. A standalone daemon —
+        // the SYSTEM task that lights the board before logon — must keep
+        // writing, or the strip stays dark until the desktop app starts.
+        let embedded = IS_EMBEDDED.load(Ordering::SeqCst);
+        // A standalone daemon stands down once a desktop session is driving the
+        // strip; before logon nothing else can, so it keeps writing.
+        let session_owns = !embedded && crate::ffi::session_driver_present();
+        if (embedded && !STREAM_ENABLED.load(Ordering::SeqCst)) || session_owns {
             std::thread::sleep(Duration::from_millis(4));
             continue;
         }

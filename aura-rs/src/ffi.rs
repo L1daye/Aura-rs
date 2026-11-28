@@ -343,7 +343,33 @@ extern "system" {
 /// invisible to the desktop session, and the GUI would stream on top of the
 /// daemon and make the strip stutter.
 pub fn claim_stream_owner() {
-    let name = wide("Global\\aura-rs-stream");
+    claim_global_mutex("Global\\aura-rs-stream");
+}
+
+/// Marks that this desktop session drives the strip itself.
+///
+/// The boot daemon watches for it and stands down, so the two never interleave
+/// once somebody logs in.
+pub fn claim_session_driver() {
+    claim_global_mutex("Global\\aura-rs-session");
+}
+
+pub fn session_driver_present() -> bool {
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    let name = wide("Global\\aura-rs-session");
+    unsafe {
+        let h = OpenMutexW(SYNCHRONIZE, 0, name.as_ptr());
+        if h.is_null() {
+            false
+        } else {
+            CloseHandle(h);
+            true
+        }
+    }
+}
+
+fn claim_global_mutex(key: &str) {
+    let name = wide(key);
     // D:(A;;GA;;;WD) — full access for Everyone.
     let sddl = wide("D:(A;;GA;;;WD)");
     unsafe {
