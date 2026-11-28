@@ -4,7 +4,7 @@
 .gitattributes[FV6T]: F:强制全仓文本按 LF 检出 | R:- | A:- | S:AOCI 基线按原始字节比对，CRLF 会让整棵树判为 stale
 .gitignore[FV6T]: F:排除构建产物、RE 脚手架、运行时状态与发布包，并放行 docs 目录下的截图 | R:- | A:- | S:/aura-rs/target/ 与 /dist/、/pkg/ 必须留在忽略里，否则 3.2 GB 构建物进仓；docs/*.png 需单独放行，否则 README 的图 404；发布包用通配 /aura-rs-*.zip，钉死某个版本号会在下个版本把 zip 变成未跟踪文件
 AGENTS.md[SZ7S]: F:AOCI 托管的 Agent 协作说明 | R:code:aoci.txt | A:- | S:由 init 生成，勿手改受管块
-README.md[SG8M]: F:Project front page: positioning, runtime cost, four UI screenshots, effects and music modes, detectors, band map, per-zone LEDs, CLI, protocol, limits | R:code:REPORT.md, code:aura-rs/src/proto.rs, code:aura-rs/src/cli.rs | A:screenshots, runtime cost, music, band map, protocol, build | S:占用数字必须用私有工作集口径（任务管理器看到的那个），否则与用户看到的不一致；截图是实窗，左下角带着版本号，发版后必须重拍，否则与 release 对不上；docs/ui-aurora.png 与 ui-envelope.png 已退役（后者是空包络图）；0B05:1939/18F3 仍不支持
+README.md[SG8M]: F:Project front page: runtime cost, four UI screenshots, effects and music modes, detectors, band map, per-zone LEDs, CLI, protocol, limits, plugin credits | R:code:REPORT.md, code:aura-rs/src/proto.rs, code:aura-rs/src/cli.rs | A:screenshots, runtime cost, music, band map, protocol, credits | S:占用数字必须用私有工作集口径（任务管理器看到的那个）；截图是实窗，左下角带着版本号，发版后必须重拍；三个工具链链接的仓库名必须对得上——craft-anything 在 Fanqi89 名下，unslop 与 rust-anything 在 L1daye 名下，写错就 404；docs/ui-aurora.png 与 ui-envelope.png 已退役；0B05:1939/18F3 仍不支持
 REPORT.md[SA8M]: F:逆向总报告：五层架构、HID 报文族、分区与灯带长度实测、排除项 | R:code:aura-rs/src/proto.rs | A:- | S:能力表通道数不等于实际布线，灯带长度必须 walk 实测
 
 ===/<repository>/aura-rs/src/===
