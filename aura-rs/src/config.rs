@@ -7,6 +7,11 @@ use crate::device::Rgb;
 use std::fs;
 use std::path::PathBuf;
 
+/// Zones the GUI exposes. The capability table can report more, but every board
+/// this project has been tested on ships four, and the per-zone LED counts are
+/// stored in that same order.
+pub const ZONES: usize = 4;
+
 fn candidates() -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Some(explicit) = std::env::var_os("AURA_CONFIG") {
@@ -31,6 +36,12 @@ fn candidates() -> Vec<PathBuf> {
 pub struct Defaults {
     pub zone: Option<usize>,
     pub leds: Option<usize>,
+    /// Per-zone LED counts, comma separated in zone order. `leds` stays as the
+    /// single-count fallback for configs written before zones diverged.
+    pub zone_leds: Option<String>,
+    /// Which frequency band each LED listens to, comma separated in LED order.
+    /// Absent means the even low-to-high spread.
+    pub band_map: Option<String>,
     pub anim: Option<String>,
     pub color: Option<String>,
     pub color2: Option<String>,
@@ -59,6 +70,21 @@ pub struct Defaults {
 }
 
 impl Defaults {
+    /// LED count per zone, in zone order.
+    ///
+    /// A zone the user never set comes back as `None` so the caller can fall
+    /// back to the single `leds` value or to the firmware's own count.
+    pub fn zone_leds(&self) -> [Option<usize>; ZONES] {
+        let mut out = [None; ZONES];
+        let Some(spec) = self.zone_leds.as_deref() else {
+            return out;
+        };
+        for (i, part) in spec.split(',').take(ZONES).enumerate() {
+            out[i] = part.trim().parse().ok().filter(|v| *v > 0);
+        }
+        out
+    }
+
     pub fn color_rgb(&self) -> Option<Rgb> {
         self.color.as_deref().and_then(Rgb::parse)
     }
@@ -79,6 +105,8 @@ pub fn load() -> Defaults {
             match key.trim() {
                 "zone" => d.zone = val.parse().ok(),
                 "leds" => d.leds = val.parse().ok(),
+                "zone_leds" => d.zone_leds = Some(val.to_string()),
+                "band_map" => d.band_map = Some(val.to_string()),
                 "anim" if !val.is_empty() => d.anim = Some(val.to_string()),
                 "color" if !val.is_empty() => d.color = Some(val.to_string()),
                 "color2" if !val.is_empty() => d.color2 = Some(val.to_string()),
@@ -116,7 +144,7 @@ pub fn save(d: &Defaults) -> Result<PathBuf, String> {
         d.speed.map(|v| format!("{v:.2}")).unwrap_or_default()
     );
     let text = format!(
-        "{text}theme={}\nfps={}\nlang={}\nclose_action={}\nperled={}\naudio_device={}\nspectrum={}\nrail_fold={}\naurora={}\npresets={}\n",
+        "{text}theme={}\nfps={}\nlang={}\nclose_action={}\nperled={}\naudio_device={}\nspectrum={}\nrail_fold={}\naurora={}\npresets={}\nzone_leds={}\nband_map={}\n",
         d.theme.map(|v| v.to_string()).unwrap_or_default(),
         d.fps.map(|v| v.to_string()).unwrap_or_default(),
         d.lang.map(|v| v.to_string()).unwrap_or_default(),
@@ -126,7 +154,9 @@ pub fn save(d: &Defaults) -> Result<PathBuf, String> {
         d.spectrum.clone().unwrap_or_default(),
         d.rail_fold.map(|v| v.to_string()).unwrap_or_default(),
         d.aurora.map(|v| v.to_string()).unwrap_or_default(),
-        d.presets.clone().unwrap_or_default()
+        d.presets.clone().unwrap_or_default(),
+        d.zone_leds.clone().unwrap_or_default(),
+        d.band_map.clone().unwrap_or_default()
     );
     let mut last = String::from("no candidate path");
     for path in candidates() {

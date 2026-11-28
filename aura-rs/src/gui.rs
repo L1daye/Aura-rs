@@ -204,6 +204,20 @@ fn tr(zh: &'static str, en: &'static str) -> &'static str {
     }
 }
 
+/// Firmware string of the controller the background thread opened.
+///
+/// The GUI never opens the device itself, so both the rail and the About card
+/// read it from the shared slot; an empty slot means the thread has not
+/// connected yet and is drawn as a dash.
+fn firmware_label() -> String {
+    let s = crate::cli::firmware();
+    if s.is_empty() {
+        "—".to_string()
+    } else {
+        s
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Palette {
     name: &'static str,
@@ -380,6 +394,9 @@ struct App {
     val: f32,
     hex_buf: String,
     leds: usize,
+    /// LED count per zone. `leds` is only ever the count of the selected zone,
+    /// because that is what the preview and the frame builder need.
+    zone_leds: [usize; config::ZONES],
     zone_idx: usize,
     start: Instant,
     last_send: Instant,
@@ -444,6 +461,18 @@ struct App {
     sens_ratio: f32,
     /// Fixed part of the gate; raises the bar for quiet material.
     sens_floor: f32,
+    /// Which onset function runs: 0 SuperFlux, 1 energy, 2 low band.
+    detector: u8,
+    /// Which frequency band each LED listens to. Empty or short means the even
+    /// low-to-high spread.
+    band_map: Vec<usize>,
+    /// Rolling history for the follow-animation plot: timestamp, raw level,
+    /// smoothed level, hit pulse.
+    env: std::collections::VecDeque<[f32; 4]>,
+    /// When the next envelope sample is due. A deadline, not an accumulator:
+    /// `dt` is clamped to 1 ms for the smoother, so any repaint rate above
+    /// 1 kHz would still inflate an accumulator and speed the trace up.
+    env_next: Instant,
     /// Attack/release smoothing for the music modes.
     smooth: crate::music::Smoother,
     /// Folded rail groups: bit0 effects, bit1 music.
@@ -494,6 +523,38 @@ impl App {
         let link = Link::ConfigOnly(String::new());
 
         let leds = d.leds.unwrap_or(8).max(1);
+        // Per-zone counts. A zone the user never set falls back to the older
+        // single value, so a config written by an earlier build keeps working
+        // and every zone starts out agreeing with it.
+        let zone_idx0 = d.zone.unwrap_or(2).min(config::ZONES - 1);
+        let mut zone_leds = [leds; config::ZONES];
+        for (i, v) in d.zone_leds().iter().enumerate() {
+            if let Some(n) = v {
+                zone_leds[i] = (*n).max(1);
+            }
+        }
+        let leds = zone_leds[zone_idx0];
+
+        // Per-LED frequency binding. A short or absent list is filled with the
+        // even spread, so the editor always has one handle per LED and a stale
+        // map can never leave an LED dark.
+        let mut band_map: Vec<usize> = d
+            .band_map
+            .as_deref()
+            .map(|s| {
+                s.split(',')
+                    .filter_map(|t| t.trim().parse::<usize>().ok())
+                    .take(crate::audio::BANDS)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if band_map.len() < leds {
+            let from = band_map.len();
+            for i in from..leds {
+                band_map.push(crate::music::default_band(i, leds));
+            }
+        }
+        band_map.truncate(leds);
         // Overrides from the file. A `-` slot means "let the animation drive
         // this one"; a stale count is tolerated, the rest just stays unpinned.
         let mut perled: Vec<Option<Rgb>> = vec![None; leds];
@@ -534,6 +595,14 @@ impl App {
             .and_then(|v| v.trim().parse::<u32>().ok())
             .map(|v| (v.min(100) as f32) / 100.0)
             .unwrap_or(0.5);
+        // Seventh field: which onset function to run. Configs written before
+        // the choice existed stop at six and get SuperFlux.
+        let detector = sp
+            .next()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(0)
+            .min(2) as u8;
+        crate::audio::set_detector(detector);
 
         let audio_device = d.audio_device.clone().filter(|s| !s.is_empty());
         crate::audio::set_target(audio_device.clone());
@@ -549,7 +618,8 @@ impl App {
             val: v,
             hex_buf: format!("{:02X}{:02X}{:02X}", color.r, color.g, color.b),
             leds,
-            zone_idx: d.zone.unwrap_or(2),
+            zone_leds,
+            zone_idx: zone_idx0,
             start: Instant::now(),
             last_send: Instant::now() - Duration::from_secs(1),
             fw_sent: None,
@@ -585,6 +655,10 @@ impl App {
             kick_smooth,
             sens_ratio,
             sens_floor,
+            detector,
+            band_map,
+            env: std::collections::VecDeque::with_capacity(ENV_LEN + 1),
+            env_next: Instant::now(),
             tray_hidden: false,
             stream_hidden: false,
             reopen_at: Instant::now(),
@@ -668,6 +742,23 @@ impl App {
         }
     }
 
+    /// Keep every per-LED vector the same length as the strip.
+    ///
+    /// Growing keeps the existing bindings and fills the new LEDs with the even
+    /// spread; shrinking drops the tail. Both the colour overrides and the
+    /// frequency map have to move together or the editor shows handles for LEDs
+    /// that do not exist.
+    fn sync_led_slots(&mut self) {
+        self.perled.resize(self.leds, None);
+        if self.band_map.len() < self.leds {
+            let from = self.band_map.len();
+            for i in from..self.leds {
+                self.band_map.push(crate::music::default_band(i, self.leds));
+            }
+        }
+        self.band_map.truncate(self.leds);
+    }
+
     fn frame_colors(&self) -> Vec<Rgb> {
         // Music modes are driven by what the machine is playing, not by the
         // clock, so they never touch the animation engine.
@@ -678,6 +769,7 @@ impl App {
                 self.start.elapsed().as_secs_f32(),
                 &self.smooth,
                 snap.live,
+                &self.band_map,
                 snap.beat,
                 [self.color, self.color2],
                 self.leds,
@@ -745,16 +837,31 @@ impl App {
             close_action: self.remembered_close.clone(),
             audio_device: self.audio_device.clone(),
             spectrum: Some(format!(
-                "{},{},{},{},{},{}",
+                "{},{},{},{},{},{},{}",
                 self.spec_mode,
                 u8::from(self.kick),
                 (self.level_smooth * 100.0).round() as u32,
                 (self.kick_smooth * 100.0).round() as u32,
                 (self.sens_ratio * 100.0).round() as u32,
-                (self.sens_floor * 100.0).round() as u32
+                (self.sens_floor * 100.0).round() as u32,
+                self.detector
             )),
             rail_fold: Some(self.rail_fold),
             aurora: Some(self.aurora_scheme),
+            zone_leds: Some(
+                self.zone_leds
+                    .iter()
+                    .map(|n| n.to_string())
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ),
+            band_map: Some(
+                self.band_map
+                    .iter()
+                    .map(|b| b.to_string())
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ),
             presets: Some(
                 self.presets
                     .iter()
@@ -1181,26 +1288,23 @@ fn hz_label(i: usize) -> String {
     }
 }
 
-fn band_at(x: f32, plot: Rect, n: usize) -> usize {
-    let t = ((x - plot.left()) / plot.width().max(1.0)).clamp(0.0, 1.0);
-    (t * (n - 1) as f32).round() as usize
-}
-
 /// Frequency display under the preview: bars or a curve on a log axis.
 fn spectrum_panel(
     ui: &mut egui::Ui,
     snap: &crate::audio::Snapshot,
+    // How many bars to draw: the LED count, so the chart shows the same
+    // resolution the strip can actually display instead of 512 bins nobody
+    // can see.
+    bars: usize,
+    // The two picks, so the chart is drawn in the same colours as the strip.
+    colors: [Rgb; 2],
     mode: &mut u8,
-    kick: &mut bool,
-    level_smooth: &mut f32,
-    kick_smooth: &mut f32,
-    sens_ratio: &mut f32,
-    sens_floor: &mut f32,
-    pulse: f32,
-    flux: f32,
-    threshold: f32,
 ) {
     let n = crate::audio::BANDS;
+    // One bar per LED: the analyser can separate 512 bands, but the strip can
+    // only show as many steps as it has LEDs, and a 512-bar chart above an
+    // eight-LED strip promises resolution that does not exist.
+    let bars = bars.clamp(1, n);
     egui::Frame::NONE
         .fill(card())
         .corner_radius(CornerRadius::same(16))
@@ -1218,64 +1322,8 @@ fn spectrum_panel(
                     *mode = 1;
                 }
                 ui.add_space(14.0);
-                // A checkbox, not a mode switch: the hit rides on top of the
-                // loudness instead of replacing it.
-                ui.checkbox(kick, tr("鼓点叠加", "Add hits"));
-                if *kick {
-                    // Live hit strength, so the sliders can be judged by eye.
-                    ui.add_space(8.0);
-                    let (r, _) = ui.allocate_exact_size(Vec2::new(6.0, 14.0), Sense::hover());
-                    let h = r.height() * pulse.clamp(0.0, 1.0);
-                    ui.painter()
-                        .rect_filled(r, CornerRadius::same(2), raised());
-                    ui.painter().rect_filled(
-                        Rect::from_min_max(
-                            egui::pos2(r.left(), r.bottom() - h),
-                            egui::pos2(r.right(), r.bottom()),
-                        ),
-                        CornerRadius::same(2),
-                        accent(),
-                    );
-                    // The number the slider is really tuning: what the detector
-                    // measures this frame against what it needs to fire.
-                    ui.add_space(10.0);
-                    let hitting = flux >= threshold;
-                    ui.label(
-                        RichText::new(format!("{flux:.2} / {threshold:.2}"))
-                            .size(11.0)
-                            .color(if hitting { accent() } else { MUTED }),
-                    );
-                }
             });
-            ui.add_space(8.0);
-            // Two titled blocks: what the lights do with a hit on the left, how
-            // the detector decides a hit happened on the right.
-            // set_width sets the *content* width; each side adds BLOCK_PAD, and
-            // forgetting that pushes the pair past the card's right edge.
-            let block_w = ((ui.available_width() - 12.0) * 0.5 - 2.0 * BLOCK_PAD).max(210.0);
-            ui.horizontal(|ui| {
-                slider_block(
-                    ui,
-                    tr("跟随平滑度调节", "Follow smoothing"),
-                    &mut [
-                        (tr("音量", "Level"), level_smooth),
-                        (tr("鼓点", "Hit"), kick_smooth),
-                    ],
-                    block_w,
-                );
-                ui.add_space(12.0);
-                slider_block(
-                    ui,
-                    tr("鼓点识别调节", "Onset detection"),
-                    &mut [
-                        (tr("识别灵敏度", "Sensitivity"), sens_ratio),
-                        (tr("算法灵敏度", "Algorithm"), sens_floor),
-                    ],
-                    block_w,
-                );
-            });
-            ui.add_space(10.0);
-
+            ui.add_space(12.0);
             let (rect, _resp) =
                 ui.allocate_exact_size(Vec2::new(ui.available_width(), 148.0), Sense::hover());
             let painter = ui.painter_at(rect);
@@ -1284,12 +1332,34 @@ fn spectrum_panel(
                 egui::pos2(rect.left() + 12.0, rect.top() + 10.0),
                 egui::pos2(rect.right() - 12.0, rect.bottom() - 22.0),
             );
-            let x_of = |i: usize| plot.left() + plot.width() * i as f32 / (n - 1).max(1) as f32;
+            // Position along the plot, as a fraction of its width.
+            let at = |frac: f32| plot.left() + plot.width() * frac;
+            // Bars sit on cell centres. Anchoring them on the plot edges instead
+            // would cut the first and last bar in half against the frame.
+            let bar_x = |i: usize| at((i as f32 + 0.5) / bars as f32);
+            // Loudest band inside bar i. A spectrum reads as peaks; averaging
+            // flattens every peak into mush and hides the kick.
+            let bar_value = |i: usize| {
+                if !snap.live {
+                    return 0.0;
+                }
+                let lo = i * n / bars;
+                let hi = (((i + 1) * n) / bars).max(lo + 1).min(n);
+                snap.bands[lo..hi].iter().cloned().fold(0.0f32, f32::max)
+            };
+            // The chart is the strip's own picture: same two colours, left to
+            // right, so what the panel shows is what the LEDs will do.
+            let [c1, c2] = colors;
+            let mix = |t: f32| {
+                let f = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t) as u8;
+                Color32::from_rgb(f(c1.r, c2.r), f(c1.g, c2.g), f(c1.b, c2.b))
+            };
 
-            // Axis ticks, log spaced by construction of the bands.
+            // Axis ticks, log spaced by construction of the bands. Positioned by
+            // frequency, so they stay put whatever the bar count is.
             for hz in [40.0f32, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0, 10000.0] {
                 let i = crate::audio::band_index_of(hz);
-                let x = x_of(i);
+                let x = at(i as f32 / (n - 1).max(1) as f32);
                 painter.line_segment(
                     [egui::pos2(x, plot.bottom()), egui::pos2(x, plot.bottom() + 4.0)],
                     Stroke::new(1.0, hairline()),
@@ -1303,40 +1373,208 @@ fn spectrum_panel(
                 );
             }
 
-            let cool = Color32::from_rgb(0x5e, 0xa8, 0xff);
             if *mode == 0 {
-                let bw = (plot.width() / n as f32) * 0.62;
-                for i in 0..n {
-                    let v = if snap.live { snap.bands[i] } else { 0.0 };
-                    let x = x_of(i);
+                let bw = (plot.width() / bars as f32) * 0.62;
+                for i in 0..bars {
+                    let v = bar_value(i);
+                    let x = bar_x(i);
                     let top = plot.bottom() - plot.height() * v.clamp(0.0, 1.0);
-                    let mix = i as f32 / (n - 1) as f32;
-                    let col = Color32::from_rgb(
-                        (cool.r() as f32 + (accent().r() as f32 - cool.r() as f32) * mix) as u8,
-                        (cool.g() as f32 + (accent().g() as f32 - cool.g() as f32) * mix) as u8,
-                        (cool.b() as f32 + (accent().b() as f32 - cool.b() as f32) * mix) as u8,
-                    );
                     painter.rect_filled(
                         Rect::from_min_max(
                             egui::pos2(x - bw / 2.0, top),
                             egui::pos2(x + bw / 2.0, plot.bottom()),
                         ),
                         CornerRadius::same(2),
-                        col,
+                        mix(i as f32 / (bars - 1).max(1) as f32),
                     );
                 }
             } else {
+                // A curve has no width to lose, so it keeps the analyser's full
+                // 512-band resolution: the bars are limited by the strip, the
+                // line is not.
                 let pts: Vec<egui::Pos2> = (0..n)
                     .map(|i| {
                         let v = if snap.live { snap.bands[i] } else { 0.0 };
-                        egui::pos2(x_of(i), plot.bottom() - plot.height() * v.clamp(0.0, 1.0))
+                        egui::pos2(
+                            at(i as f32 / (n - 1).max(1) as f32),
+                            plot.bottom() - plot.height() * v.clamp(0.0, 1.0),
+                        )
                     })
                     .collect();
-                for w in pts.windows(2) {
-                    painter.line_segment([w[0], w[1]], Stroke::new(1.6, accent()));
+                for (i, w) in pts.windows(2).enumerate() {
+                    painter.line_segment(
+                        [w[0], w[1]],
+                        Stroke::new(1.6, mix(i as f32 / (n - 1).max(1) as f32)),
+                    );
                 }
             }
         });
+}
+
+/// How many envelope samples are due at `now`, advancing `next` past them.
+///
+/// Split out of the frame loop so the property that matters can be tested
+/// without a window: the sample rate must not depend on how often the caller
+/// runs. egui repaints on every input event, so a per-call sample tied the
+/// trace's scroll speed to the mouse.
+pub fn env_due(next: &mut Instant, now: Instant, step: Duration) -> usize {
+    if now.saturating_duration_since(*next) > step * 8 {
+        // Woken from a stall (minimised, or the machine slept): resume from
+        // now instead of dumping a burst of identical samples.
+        *next = now;
+    }
+    let mut due = 0;
+    // Bounded so a zero step cannot spin forever.
+    while *next <= now && due < 8 {
+        *next += step;
+        due += 1;
+    }
+    due
+}
+
+/// Per-LED frequency binding: one draggable handle per LED on the log axis.
+///
+/// The default is an even low-to-high spread, which is what a spectrum strip
+/// wants — but an eight-LED strip driven by 512 analyser bands means each LED
+/// covers 64 of them, and somebody mixing music may want the bass on three
+/// LEDs and everything above 2 kHz on one. Dragging is the direct expression of
+/// "this LED listens there".
+fn band_map_editor(ui: &mut egui::Ui, map: &mut [usize]) -> bool {
+    let n = crate::audio::BANDS;
+    let (rect, _resp) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 88.0), Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, CornerRadius::same(10), bg());
+    let plot = Rect::from_min_max(
+        egui::pos2(rect.left() + 18.0, rect.top() + 26.0),
+        egui::pos2(rect.right() - 18.0, rect.bottom() - 26.0),
+    );
+    // Same log axis as the spectrum chart, so a handle sits under the bar it
+    // is listening to.
+    for hz in [40.0f32, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0, 10000.0] {
+        let i = crate::audio::band_index_of(hz);
+        let x = plot.left() + plot.width() * i as f32 / (n - 1) as f32;
+        painter.line_segment(
+            [
+                egui::pos2(x, plot.top() - 4.0),
+                egui::pos2(x, plot.bottom() + 4.0),
+            ],
+            Stroke::new(1.0, hairline()),
+        );
+        painter.text(
+            egui::pos2(x, rect.bottom() - 8.0),
+            egui::Align2::CENTER_CENTER,
+            hz_label(i),
+            FontId::monospace(9.0),
+            MUTED,
+        );
+    }
+    let cy = plot.center().y;
+    painter.line_segment(
+        [egui::pos2(plot.left(), cy), egui::pos2(plot.right(), cy)],
+        Stroke::new(2.0, raised()),
+    );
+
+    let x_of = |b: usize| plot.left() + plot.width() * b.min(n - 1) as f32 / (n - 1) as f32;
+    let mut changed = false;
+    for i in 0..map.len() {
+        let r = Rect::from_center_size(egui::pos2(x_of(map[i]), cy), Vec2::splat(18.0));
+        let resp = ui.interact(r, ui.scope_id().with(("bandmap", i)), Sense::drag());
+        if resp.dragged() {
+            if let Some(p) = ui.ctx().pointer_interact_pos() {
+                let t = ((p.x - plot.left()) / plot.width().max(1.0)).clamp(0.0, 1.0);
+                let b = (t * (n - 1) as f32).round() as usize;
+                if b != map[i] {
+                    map[i] = b;
+                    changed = true;
+                }
+            }
+        }
+        let x = x_of(map[i]);
+        let active = resp.hovered() || resp.dragged();
+        painter.circle_filled(
+            egui::pos2(x, cy),
+            7.0,
+            if active {
+                accent()
+            } else {
+                Color32::from_rgb(0x39, 0x39, 0x39)
+            },
+        );
+        painter.text(
+            egui::pos2(x, cy),
+            egui::Align2::CENTER_CENTER,
+            format!("{i}"),
+            FontId::monospace(9.0),
+            if active { Color32::BLACK } else { MUTED },
+        );
+        if active {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+    }
+    changed
+}
+
+/// What the smoothing actually does to the signal.
+///
+/// Three traces: the raw analyser level (dim), the smoothed copy the lights
+/// read (primary), and the hit pulse (secondary). The gap between the first two
+/// *is* the "level" slider, and the decay of the third *is* the "hit" slider —
+/// which is the only way to tune them by anything other than feel.
+///
+/// The x axis is wall clock time, not sample index. Index-based x tied the
+/// scroll speed to how often samples were pushed, and egui repaints on every
+/// input event — so moving the mouse scrolled the trace at mouse speed. With
+/// time on the axis a sampling slip changes how dense the trace looks, never
+/// how fast it moves. `window` is the number of seconds the plot spans.
+fn envelope_plot(
+    ui: &mut egui::Ui,
+    env: &std::collections::VecDeque<[f32; 4]>,
+    colors: [Rgb; 2],
+    window: f32,
+) {
+    let (rect, _resp) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 104.0), Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, CornerRadius::same(10), bg());
+    let plot = Rect::from_min_max(
+        egui::pos2(rect.left() + 12.0, rect.top() + 8.0),
+        egui::pos2(rect.right() - 12.0, rect.bottom() - 8.0),
+    );
+    // Quarter lines, so a trace can be read against a scale and not just
+    // against its neighbour.
+    for f in [0.25f32, 0.5, 0.75, 1.0] {
+        let y = plot.bottom() - plot.height() * f;
+        painter.line_segment(
+            [egui::pos2(plot.left(), y), egui::pos2(plot.right(), y)],
+            Stroke::new(1.0, hairline()),
+        );
+    }
+    let window = window.max(0.5);
+    let t_now = env.back().map(|s| s[0]).unwrap_or(0.0);
+    let t0 = t_now - window;
+    let x_of = |t: f32| plot.left() + plot.width() * ((t - t0) / window).clamp(0.0, 1.0);
+    let y_of = |v: f32| plot.bottom() - plot.height() * v.clamp(0.0, 1.0);
+    let tinted = |c: Rgb, a: u8| Color32::from_rgba_unmultiplied(c.r, c.g, c.b, a);
+
+    let mut raw = Vec::with_capacity(env.len());
+    let mut smooth = Vec::with_capacity(env.len());
+    let mut pulse = Vec::with_capacity(env.len());
+    for s in env.iter() {
+        let x = x_of(s[0]);
+        raw.push(egui::pos2(x, y_of(s[1])));
+        smooth.push(egui::pos2(x, y_of(s[2])));
+        pulse.push(egui::pos2(x, y_of(s[3])));
+    }
+    for w in raw.windows(2) {
+        painter.line_segment([w[0], w[1]], Stroke::new(1.0, Color32::from_white_alpha(55)));
+    }
+    for w in pulse.windows(2) {
+        painter.line_segment([w[0], w[1]], Stroke::new(1.2, tinted(colors[1], 200)));
+    }
+    for w in smooth.windows(2) {
+        painter.line_segment([w[0], w[1]], Stroke::new(1.8, tinted(colors[0], 255)));
+    }
 }
 
 /// A titled box holding labelled 0..1 sliders, used above the spectrum chart.
@@ -1347,6 +1585,9 @@ fn spectrum_panel(
 const SHARED_STREAM: &str = "后台推帧";
 
 const MAX_PRESETS: usize = 8;
+
+/// Samples kept for the follow-animation plot: about four seconds at 60 fps.
+const ENV_LEN: usize = 240;
 
 /// Aurora palettes. This effect is picked for its look, so it ships its own
 /// schemes instead of following the primary/secondary picker.
@@ -1359,6 +1600,20 @@ const AURORA: [(&str, &str, [u8; 3], [u8; 3]); 4] = [
 
 const BLOCK_LABEL_W: f32 = 74.0;
 const BLOCK_PAD: f32 = 14.0;
+
+/// Duotone palettes for the music modes, all deliberately low-saturation.
+///
+/// Music lighting runs for hours, and a fully saturated pair of picks turns
+/// into a headache long before the song ends. These are the pairs that still
+/// read as two distinct colours on a strip that is often only eight LEDs long.
+const MUSIC_PRESETS: [(&str, &str, [u8; 3], [u8; 3]); 6] = [
+    ("雾蓝", "Mist", [0x7d, 0x93, 0xa8], [0xa8, 0xb8, 0xc4]),
+    ("砂杏", "Sand", [0xb3, 0x9a, 0x86], [0xcb, 0xb8, 0xa6]),
+    ("苔绿", "Moss", [0x8b, 0xa8, 0x8c], [0xb2, 0xc4, 0xb0]),
+    ("藕荷", "Mauve", [0xa8, 0x94, 0xa8], [0xc4, 0xb6, 0xc6]),
+    ("烟粉", "Blush", [0xc1, 0x9f, 0x9a], [0xd7, 0xc1, 0xbc]),
+    ("墨青", "Slate", [0x6f, 0x88, 0x90], [0x9f, 0xb4, 0xbc]),
+];
 
 fn slider_block(ui: &mut egui::Ui, title: &str, rows: &mut [(&str, &mut f32)], width: f32) {
     egui::Frame::NONE
@@ -1633,6 +1888,36 @@ fn swatch(ui: &mut egui::Ui, rgb: [u8; 3]) -> egui::Response {
     resp
 }
 
+/// A two-tone chip: left half is the primary pick, right half the secondary.
+fn duo_swatch(ui: &mut egui::Ui, a: [u8; 3], b: [u8; 3], active: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(46.0, 24.0), Sense::click());
+    let r = CornerRadius::same(6);
+    let mid = rect.center().x;
+    ui.painter().rect_filled(
+        Rect::from_min_max(rect.min, egui::pos2(mid, rect.max.y)),
+        r,
+        Color32::from_rgb(a[0], a[1], a[2]),
+    );
+    ui.painter().rect_filled(
+        Rect::from_min_max(egui::pos2(mid, rect.min.y), rect.max),
+        r,
+        Color32::from_rgb(b[0], b[1], b[2]),
+    );
+    let ring = if active {
+        Stroke::new(1.5, accent())
+    } else if resp.hovered() {
+        Stroke::new(1.0, Color32::from_white_alpha(120))
+    } else {
+        Stroke::new(1.0, hairline())
+    };
+    ui.painter()
+        .rect_stroke(rect, r, ring, egui::StrokeKind::Inside);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.clicked()
+}
+
 /// Two-state switch for the numeric channel group.
 fn segmented(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
     segmented_w(ui, label, active, 56.0)
@@ -1729,15 +2014,35 @@ impl eframe::App for App {
         // The capture thread owns onset detection; it needs the live setting.
         crate::audio::set_sensitivity(self.sens_ratio, self.sens_floor);
 
-        // Smooth the analyser once per frame; the LEDs read the smoothed copy.
+        // Everything time-based in this loop runs off one deadline. egui
+        // repaints on every input event, so "once per call" is not a rate:
+        // driving the smoother and the trace from the same wall clock is what
+        // keeps both on real time.
         {
             let snap = crate::audio::current();
             let react = self.react();
-            // Measured frame time: a fixed 1/fps makes the envelope drift
-            // whenever a frame is late, which reads as uneven reaction.
-            let dt = self.smooth_at.elapsed().as_secs_f32().clamp(0.001, 0.25);
-            self.smooth_at = Instant::now();
-            self.smooth.update(&snap, dt, react);
+            let step = Duration::from_secs_f32(1.0 / self.fps.max(1) as f32);
+            let due = env_due(&mut self.env_next, Instant::now(), step);
+            if due > 0 {
+                // Real elapsed time, floored only against a zero interval. The
+                // old 1 ms floor integrated several times the real time once
+                // the repaint rate climbed past 1 kHz with the mouse moving —
+                // the hits piled up, which is exactly the denser peaks.
+                let dt = self.smooth_at.elapsed().as_secs_f32().clamp(1e-6, 0.25);
+                self.smooth_at = Instant::now();
+                self.smooth.update(&snap, dt, react);
+                for _ in 0..due {
+                    self.env.push_back([
+                        self.start.elapsed().as_secs_f32(),
+                        snap.level,
+                        self.smooth.level_for(react),
+                        self.smooth.pulse(),
+                    ]);
+                    while self.env.len() > ENV_LEN {
+                        self.env.pop_front();
+                    }
+                }
+            }
         }
 
         if self.start_hidden {
@@ -1996,30 +2301,10 @@ impl App {
                     }
                 }
 
-                ui.add_space(20.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(tr("灯珠数", "LEDs")).size(12.0).color(TEXT2));
-                    ui.add_space(12.0);
-                    let mut n = self.leds as f32;
-                    if ui
-                        .add(egui::DragValue::new(&mut n).range(1.0..=64.0).speed(1.0))
-                        .changed()
-                    {
-                        self.leds = n as usize;
-                        self.persist();
-                    }
-                    ui.add_space(12.0);
-                    ui.label(RichText::new(tr("与灯带实际颗数一致", "must match the strip")).size(11.0).color(MUTED));
-                });
-            });
-
-        ui.add_space(16.0);
-        egui::Frame::NONE
-            .fill(card())
-            .corner_radius(CornerRadius::same(16))
-            .inner_margin(Margin::same(20))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
+                // Both mechanisms live in one card: they answer the same
+                // question — "start with Windows" — and a card boundary between
+                // two checkboxes that belong together only made the page longer.
+                ui.add_space(18.0);
                 let mut boot = self.boot_start;
                 if ui
                     .checkbox(
@@ -2064,14 +2349,67 @@ impl App {
             .inner_margin(Margin::same(20))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
+                ui.label(RichText::new(tr("灯珠数（按分区）", "LEDs per zone")).size(13.0).color(TEXT2));
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(tr(
+                        "ARGB 接口没有固件上报的颗数，各分区接的灯带可以不一样长，所以按分区分别设置。改完立刻生效，预览条会跟着变。",
+                        "An ARGB header carries no LED count, so each zone is set on its own — the strips need not be the same length. Applied immediately, preview included.",
+                    ))
+                    .size(11.0)
+                    .color(MUTED),
+                );
+                ui.add_space(14.0);
+                let mut changed = false;
+                for z in 0..config::ZONES {
+                    let mut n = self.zone_leds[z] as f32;
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("{} {}", tr("分区", "Zone"), z))
+                                .size(12.0)
+                                .color(if z == self.zone_idx { accent() } else { TEXT2 }),
+                        );
+                        ui.add_space(12.0);
+                        if ui
+                            .add(egui::DragValue::new(&mut n).range(1.0..=64.0).speed(1.0))
+                            .changed()
+                        {
+                            self.zone_leds[z] = (n as usize).max(1);
+                            if z == self.zone_idx {
+                                // The preview and the frame builder both read
+                                // `leds`, so the selected zone has to push its
+                                // count through or the window disagrees with
+                                // the strip it is drawing.
+                                self.leds = self.zone_leds[z];
+                                self.sync_led_slots();
+                            }
+                            changed = true;
+                        }
+                        if z == self.zone_idx {
+                            ui.add_space(10.0);
+                            ui.label(RichText::new(tr("当前", "current")).size(11.0).color(accent()));
+                        }
+                    });
+                }
+                if changed {
+                    self.persist();
+                }
+            });
+
+        ui.add_space(16.0);
+        egui::Frame::NONE
+            .fill(card())
+            .corner_radius(CornerRadius::same(16))
+            .inner_margin(Margin::same(20))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 ui.label(RichText::new(tr("关于", "About")).size(12.0).color(MUTED));
                 ui.add_space(8.0);
                 kv(ui, tr("版本", "Version"), env!("CARGO_PKG_VERSION"));
-                let fw = match &self.link {
-                    Link::Direct { ctl, .. } if !ctl.firmware.is_empty() => ctl.firmware.clone(),
-                    _ => "—".to_string(),
-                };
-                kv(ui, tr("固件", "Firmware"), &fw);
+                // The GUI never opens the controller — the background thread is
+                // the only writer — so the firmware string has to come from
+                // there, or this row shows a dash for the whole session.
+                kv(ui, tr("固件", "Firmware"), &firmware_label());
                 kv(ui, tr("主板", "Board"), &self.board);
                 kv(ui, tr("控制器", "Controller"), "0B05:19AF");
             });
@@ -2227,20 +2565,14 @@ impl App {
         };
         if zone_picker(ui, &mut self.zone_idx, count) {
             self.fw_sent = None;
+            // Each zone has its own LED count, so switching zones has to bring
+            // the preview and the per-LED overrides with it.
+            self.leds = self.zone_leds[self.zone_idx.min(config::ZONES - 1)];
+            self.sync_led_slots();
             self.persist();
         }
         kv(ui, tr("灯珠", "LEDs"), &format!("{}", self.leds));
-        let fw = match &self.link {
-            Link::Direct { ctl, .. } => {
-                if ctl.firmware.is_empty() {
-                    "—".to_string()
-                } else {
-                    ctl.firmware.clone()
-                }
-            }
-            Link::ConfigOnly(_) => "—".to_string(),
-        };
-        kv(ui, tr("固件", "Firmware"), &fw);
+        kv(ui, tr("固件", "Firmware"), &firmware_label());
         if !self.board.is_empty() {
             kv(ui, tr("主板", "Board"), &self.board);
         }
@@ -2431,7 +2763,7 @@ impl App {
 
         // --- spectrum (music modes only) -------------------------------------
         if matches!(self.pick, Pick::Music(_)) {
-            ui.add_space(16.0);
+            let snap_now = crate::audio::current();
             let before = (
                 self.spec_mode,
                 self.kick,
@@ -2439,25 +2771,199 @@ impl App {
                 (self.kick_smooth * 100.0) as u32,
                 (self.sens_ratio * 100.0) as u32,
                 (self.sens_floor * 100.0) as u32,
+                self.detector,
             );
-            // Read the detector's numbers before borrowing the fields mutably.
-            let pulse = self.smooth.pulse();
-            let snap_now = crate::audio::current();
-            let flux = snap_now.odf;
-            let threshold = snap_now.gate;
+
+            // --- spectrum: the picture only ---------------------------------
+            ui.add_space(16.0);
             spectrum_panel(
                 ui,
                 &snap_now,
+                self.leds,
+                [self.color, self.color2],
                 &mut self.spec_mode,
-                &mut self.kick,
-                &mut self.level_smooth,
-                &mut self.kick_smooth,
-                &mut self.sens_ratio,
-                &mut self.sens_floor,
-                pulse,
-                flux,
-                threshold,
             );
+
+            // --- band map ---------------------------------------------------
+            // Which slice of the spectrum each LED owns. Its own card: the
+            // spectrum card answers "what is playing", this one answers "which
+            // LED cares about which part of it".
+            ui.add_space(16.0);
+            egui::Frame::NONE
+                .fill(card())
+                .corner_radius(CornerRadius::same(16))
+                .inner_margin(Margin::same(20))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(tr("频段映射", "Band map")).size(13.0).color(TEXT2));
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new(tr(
+                                "拖动圆点，决定每颗灯珠听哪段频率",
+                                "Drag a dot to pick the band each LED listens to",
+                            ))
+                            .size(11.0)
+                            .color(MUTED),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(tr("恢复线性", "Reset")).size(11.0).color(TEXT2),
+                                    )
+                                    .fill(raised())
+                                    .corner_radius(CornerRadius::same(6))
+                                    .min_size(Vec2::new(64.0, 22.0)),
+                                )
+                                .clicked()
+                            {
+                                for (i, b) in self.band_map.iter_mut().enumerate() {
+                                    *b = crate::music::default_band(i, self.leds);
+                                }
+                                self.persist();
+                            }
+                        });
+                    });
+                    ui.add_space(10.0);
+                    if band_map_editor(ui, &mut self.band_map) {
+                        self.persist();
+                    }
+                });
+
+            // --- follow animation ------------------------------------------
+            // Everything about *how* the lights follow, in one card: the hit
+            // layer, the detector, both smoothing pairs, and the envelope that
+            // shows what they are doing. The spectrum card keeps only the
+            // picture, because "what am I listening to" and "how should the
+            // lights react" are two different questions.
+            ui.add_space(16.0);
+            let pulse = self.smooth.pulse();
+            let flux = snap_now.odf;
+            let threshold = snap_now.gate;
+            egui::Frame::NONE
+                .fill(card())
+                .corner_radius(CornerRadius::same(16))
+                .inner_margin(Margin::same(20))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(tr("跟随动画", "Follow animation")).size(13.0).color(TEXT2));
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new(tr(
+                                "检测、叠加、平滑——亮度怎么跟着音乐走",
+                                "Detect, layer, smooth — how the lights follow the music",
+                            ))
+                            .size(11.0)
+                            .color(MUTED),
+                        );
+                    });
+                    ui.add_space(12.0);
+
+                    // A checkbox, not a mode switch: the hit rides on top of the
+                    // loudness instead of replacing it.
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.kick, tr("鼓点叠加", "Add hits"));
+                        if self.kick {
+                            // Live hit strength, so the sliders can be judged
+                            // by eye.
+                            ui.add_space(8.0);
+                            let (r, _) =
+                                ui.allocate_exact_size(Vec2::new(6.0, 14.0), Sense::hover());
+                            let h = r.height() * pulse.clamp(0.0, 1.0);
+                            ui.painter().rect_filled(r, CornerRadius::same(2), raised());
+                            ui.painter().rect_filled(
+                                Rect::from_min_max(
+                                    egui::pos2(r.left(), r.bottom() - h),
+                                    egui::pos2(r.right(), r.bottom()),
+                                ),
+                                CornerRadius::same(2),
+                                accent(),
+                            );
+                            // The number the slider is really tuning: what the
+                            // detector measures this frame against what it
+                            // needs to fire.
+                            ui.add_space(10.0);
+                            let hitting = flux >= threshold;
+                            ui.label(
+                                RichText::new(format!("{flux:.2} / {threshold:.2}"))
+                                    .size(11.0)
+                                    .color(if hitting { accent() } else { MUTED }),
+                            );
+                        }
+                    });
+
+                    ui.add_space(10.0);
+                    // Which onset function runs. All three feed the same gate,
+                    // so the sliders stay calibrated — this only changes what
+                    // counts as a hit.
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(tr("检测算法", "Detector")).size(11.0).color(MUTED));
+                        ui.add_space(10.0);
+                        for (i, (zh, en)) in [
+                            ("频谱通量", "SuperFlux"),
+                            ("能量", "Energy"),
+                            ("低频", "Low band"),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            if segmented(ui, tr(zh, en), self.detector == i as u8) {
+                                self.detector = i as u8;
+                                crate::audio::set_detector(self.detector);
+                            }
+                            ui.add_space(2.0);
+                        }
+                    });
+
+                    ui.add_space(10.0);
+                    // set_width sets the *content* width; the frame adds
+                    // BLOCK_PAD on each side.
+                    let block_w = (ui.available_width() - 2.0 * BLOCK_PAD).max(210.0);
+                    slider_block(
+                        ui,
+                        tr("鼓点识别调节", "Onset detection"),
+                        &mut [
+                            (tr("识别灵敏度", "Sensitivity"), &mut self.sens_ratio),
+                            (tr("算法灵敏度", "Algorithm"), &mut self.sens_floor),
+                        ],
+                        block_w,
+                    );
+                    ui.add_space(10.0);
+                    slider_block(
+                        ui,
+                        tr("跟随平滑度调节", "Follow smoothing"),
+                        &mut [
+                            (tr("音量", "Level"), &mut self.level_smooth),
+                            (tr("鼓点", "Hit"), &mut self.kick_smooth),
+                        ],
+                        block_w,
+                    );
+
+                    ui.add_space(12.0);
+                    envelope_plot(
+                        ui,
+                        &self.env,
+                        [self.color, self.color2],
+                        ENV_LEN as f32 / self.fps.max(1) as f32,
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        for (zh, en, c) in [
+                            ("原始", "Raw", Color32::from_white_alpha(90)),
+                            ("跟随", "Tracked", Color32::from_rgb(self.color.r, self.color.g, self.color.b)),
+                            ("鼓点", "Hit", Color32::from_rgb(self.color2.r, self.color2.g, self.color2.b)),
+                        ] {
+                            let (r, _) = ui.allocate_exact_size(Vec2::new(14.0, 3.0), Sense::hover());
+                            ui.painter().rect_filled(r, CornerRadius::same(1), c);
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(tr(zh, en)).size(10.0).color(MUTED));
+                            ui.add_space(12.0);
+                        }
+                    });
+                });
+
             let after = (
                 self.spec_mode,
                 self.kick,
@@ -2465,11 +2971,63 @@ impl App {
                 (self.kick_smooth * 100.0) as u32,
                 (self.sens_ratio * 100.0) as u32,
                 (self.sens_floor * 100.0) as u32,
+                self.detector,
             );
             if before != after {
                 self.persist();
             }
         }
+
+        ui.add_space(16.0);
+
+        // --- music palettes -------------------------------------------------
+        egui::Frame::NONE
+            .fill(card())
+            .corner_radius(CornerRadius::same(16))
+            .inner_margin(Margin::same(20))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(tr("音乐配色", "Music palettes")).size(13.0).color(TEXT2));
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new(tr(
+                            "低饱和的双色组合，长时间看不刺眼",
+                            "Low-saturation duotones that stay easy on the eyes",
+                        ))
+                        .size(11.0)
+                        .color(MUTED),
+                    );
+                });
+                ui.add_space(12.0);
+                let mut chosen: Option<([u8; 3], [u8; 3])> = None;
+                ui.horizontal_wrapped(|ui| {
+                    for (_, _, a, b) in MUSIC_PRESETS {
+                        let active = self.color.r == a[0]
+                            && self.color.g == a[1]
+                            && self.color.b == a[2]
+                            && self.color2.r == b[0]
+                            && self.color2.g == b[1]
+                            && self.color2.b == b[2];
+                        if duo_swatch(ui, a, b, active) {
+                            chosen = Some((a, b));
+                        }
+                        ui.add_space(6.0);
+                    }
+                });
+                if let Some((a, b)) = chosen {
+                    self.color = Rgb::new(a[0], a[1], a[2]);
+                    self.color2 = Rgb::new(b[0], b[1], b[2]);
+                    // Keep the HSV picker in step, or the next drag snaps back
+                    // to the colour it showed before the preset was applied.
+                    let (h, s, v) = self.color.to_hsv();
+                    self.hue = h;
+                    self.sat = s;
+                    self.val = v;
+                    self.hex_buf = format!("{:02X}{:02X}{:02X}", a[0], a[1], a[2]);
+                    self.persist();
+                }
+            });
 
         ui.add_space(16.0);
 

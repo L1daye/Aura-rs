@@ -184,8 +184,13 @@ fn resolve_leds(ctl: &AuraController, zone: usize, flag: Option<usize>) -> usize
         // A board zone has a fixed, firmware-declared LED count: pushing more
         // than that shifts the offsets the controller expects.
         ZoneKind::Fixed => flag.unwrap_or(z.leds as usize).min(z.leds as usize),
+        // An ARGB header has no idea what is wired to it, so the per-zone
+        // count wins, then the old single-count setting, then a guess.
         ZoneKind::Addressable => flag
-            .or_else(|| load_defaults().leds)
+            .or_else(|| {
+                let d = load_defaults();
+                d.zone_leds()[zone.min(crate::config::ZONES - 1)].or(d.leds)
+            })
             .unwrap_or(30),
     }
 }
@@ -534,6 +539,21 @@ pub fn has_device() -> bool {
     DEVICE_OK.load(Ordering::Relaxed)
 }
 
+/// Firmware string of the controller this process opened.
+///
+/// The GUI never opens the device — the background thread is the only writer —
+/// so without somewhere shared to put it the About card would show a dash for
+/// the whole session.
+static FIRMWARE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub fn firmware() -> String {
+    FIRMWARE
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or_default()
+}
+
 /// Start the background streamer. It opens the controller immediately and then
 /// idles until enabled, so taking over costs one frame instead of a device open.
 pub fn start_stream() {
@@ -561,6 +581,7 @@ fn run_daemon(fps: u64) -> Result<(), String> {
     let mut ctl: Option<AuraController> = None;
     let mut zone_idx = 2usize;
     let mut leds = 8usize;
+    let mut band_map: Vec<usize> = Vec::new();
     let mut anim_name = String::new();
     let mut anim = Animation::Off;
     let mut fw_effect: Option<Effect> = None;
@@ -596,8 +617,20 @@ fn run_daemon(fps: u64) -> Result<(), String> {
             if let Some(z) = d.zone {
                 zone_idx = z;
             }
-            if let Some(l) = d.leds {
+            // Per-zone count first: an ARGB header carries whatever the user
+            // wired to it, and the four zones need not agree.
+            if let Some(l) = d.zone_leds()[zone_idx.min(crate::config::ZONES - 1)].or(d.leds) {
                 leds = l.max(1);
+            }
+            // Per-LED frequency binding. An absent or short list leaves the
+            // rest on the even spread, so a stale map cannot black a strip.
+            if let Some(s) = d.band_map.as_deref() {
+                band_map = s
+                    .split(',')
+                    .filter_map(|t| t.trim().parse::<usize>().ok())
+                    .take(crate::audio::BANDS)
+                    .collect();
+                band_map.truncate(leds);
             }
             if let Some(c) = d.color.as_deref().and_then(Rgb::parse) {
                 color = c;
@@ -624,6 +657,11 @@ fn run_daemon(fps: u64) -> Result<(), String> {
                     let ratio = f[4].trim().parse::<u32>().unwrap_or(50).min(100) as f32 / 100.0;
                     let floor = f[5].trim().parse::<u32>().unwrap_or(50).min(100) as f32 / 100.0;
                     crate::audio::set_sensitivity(ratio, floor);
+                }
+                // Seventh field is the onset detector; older configs stop at
+                // six, which leaves SuperFlux selected.
+                if let Some(v) = f.get(6).and_then(|v| v.trim().parse::<u32>().ok()) {
+                    crate::audio::set_detector(v.min(2) as u8);
                 }
             }
             if let Some(v) = d.saturation {
@@ -669,6 +707,9 @@ fn run_daemon(fps: u64) -> Result<(), String> {
                 Ok(c) => {
                     say(&format!("controller connected ({} zones)", c.zones.len()));
                     DEVICE_OK.store(true, Ordering::Relaxed);
+                    if let Ok(mut g) = FIRMWARE.lock() {
+                        *g = Some(c.firmware.clone());
+                    }
                     ctl = Some(c);
                 }
                 Err(e) => {
@@ -734,6 +775,7 @@ fn run_daemon(fps: u64) -> Result<(), String> {
                 start.elapsed().as_secs_f32(),
                 &smooth,
                 snap.live,
+                &band_map,
                 snap.beat,
                 [color, color2],
                 leds,

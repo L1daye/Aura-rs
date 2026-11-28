@@ -100,6 +100,25 @@ fn sensitivity_ratio() -> f32 {
 fn sensitivity_floor() -> f32 {
     f32::from_bits(SENS_FLOOR.load(Ordering::Relaxed))
 }
+
+/// Which onset function the capture thread runs.
+///
+/// All three report on roughly the same 0..1 scale, so the adaptive gate below
+/// keeps its meaning when the user switches — the sliders stay calibrated
+/// instead of having to be retuned per detector.
+static DETECTOR: AtomicU32 = AtomicU32::new(0);
+
+pub fn set_detector(kind: u8) {
+    DETECTOR.store(kind.min(2) as u32, Ordering::Relaxed);
+}
+
+fn detector() -> u32 {
+    DETECTOR.load(Ordering::Relaxed).min(2)
+}
+
+/// Bands the low-band detector listens to: 40 Hz .. ~1.2 kHz, which is where a
+/// kick, a bass line and a floor tom live.
+const LOW_BANDS: usize = 64;
 static STARTED: AtomicBool = AtomicBool::new(false);
 static FAILURE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 /// Friendly name of the endpoint the user pinned, if any.
@@ -261,10 +280,12 @@ fn capture_loop() -> Result<(), String> {
     let mut acc: Vec<f32> = Vec::with_capacity(WINDOW);
     let mut peak_hint = 0.0f32;
     let mut window_serial: u32 = 0;
-    // SuperFlux state: the previous log spectrum, a rolling window of onset
-    // strengths for the adaptive gate, and a monotonic counter the display
-    // watches so its own frame rate cannot duplicate a hit.
+    // Detector state: the previous log spectrum (spectral detectors) and the
+    // previous loudness (energy detector), a rolling window of onset strengths
+    // for the adaptive gate, and a monotonic counter the display watches so its
+    // own frame rate cannot duplicate a hit.
     let mut prev_log = [0.0f32; BANDS];
+    let mut prev_level = 0.0f32;
     let mut odf_hist: VecDeque<f32> = VecDeque::with_capacity(64);
     let mut was_above = false;
     // Decaying peak of the onset function: the gate must stay a meaningful
@@ -312,24 +333,12 @@ fn capture_loop() -> Result<(), String> {
             }
             let (level, bands, log_now) = analyse(&window);
 
-            // SuperFlux: sum the rise over a frequency-max-filtered previous
-            // frame. The max filter is what makes this robust — vibrato and
-            // noise move energy into neighbouring bins, and without it every
-            // wobble looks like a new onset.
-            let mut odf = 0.0f32;
-            for i in 0..BANDS {
-                let lo = i.saturating_sub(1);
-                let hi = (i + 1).min(BANDS - 1);
-                let prev_max = prev_log[lo..=hi]
-                    .iter()
-                    .fold(0.0f32, |m, &v| if v > m { v } else { m });
-                let d = log_now[i] - prev_max;
-                if d > 0.0 {
-                    odf += d;
-                }
-            }
-            odf /= BANDS as f32;
+            // Onset function. Three choices, all on the same 0..1 scale so the
+            // adaptive gate below keeps its meaning — the sliders stay
+            // calibrated instead of having to be retuned per detector.
+            let odf = onset(detector(), &prev_log, &log_now, prev_level, level);
             prev_log = log_now;
+            prev_level = level;
 
             // Adaptive gate: a hit has to stand above the recent average of the
             // onset function itself, so the same setting works on quiet and
@@ -374,6 +383,47 @@ fn capture_loop() -> Result<(), String> {
 
     let _ = client.stop_stream();
     Ok(())
+}
+
+/// Onset strength for one analysis window.
+///
+/// `kind` 0 is SuperFlux: the sum of the rises of the log spectrum over a
+/// frequency-max-filtered previous frame. The max filter is what makes it
+/// robust — vibrato and noise move energy into neighbouring bins, and without
+/// it every wobble looks like a new onset. Broadband, so a kick and a snare
+/// both register.
+///
+/// `kind` 1 is the rise of the overall loudness: blind to frequency, dead
+/// steady on four-to-the-floor material and busier on a legato passage.
+///
+/// `kind` 2 is the same flux restricted to the bottom `LOW_BANDS` bins, so only
+/// a kick or a bass note can trip it.
+///
+/// All three land in roughly the same range, which is what lets one gate — and
+/// therefore one pair of sliders — serve all of them.
+pub fn onset(kind: u32, prev_log: &[f32], log_now: &[f32], prev_level: f32, level: f32) -> f32 {
+    if kind == 1 {
+        // 1.5, not 1.0: a loudness rise is a little smaller than the flux a
+        // real hit produces, and undershooting here means the fixed part of
+        // the gate swallows quiet hits that SuperFlux still catches.
+        return (level - prev_level).max(0.0) * 1.5;
+    }
+    let n = if kind == 2 { LOW_BANDS } else { BANDS };
+    let mut sum = 0.0f32;
+    for i in 0..n {
+        let lo = i.saturating_sub(1);
+        let hi = (i + 1).min(BANDS - 1);
+        let prev_max = prev_log[lo..=hi]
+            .iter()
+            .fold(0.0f32, |m, &v| if v > m { v } else { m });
+        let d = log_now[i] - prev_max;
+        if d > 0.0 {
+            sum += d;
+        }
+    }
+    // Divided by the full band count even for the low-band detector, so the
+    // two report on the same scale and one gate setting serves both.
+    sum / BANDS as f32
 }
 
 /// RMS level plus one Goertzel magnitude per band.
