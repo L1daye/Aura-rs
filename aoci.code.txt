@@ -27,7 +27,7 @@ config.toml[FV5T]: F:给 MSVC 目标开静态 CRT | R:code:aura-rs/Cargo.toml | 
 ===/<repository>/aura-rs/===
 .gitignore[FV4T]: F:排除 target 与本地默认配置 | R:- | A:- | S:aura-rs.defaults.txt 是运行时状态，进仓会泄露本机分区选择
 Cargo.toml[FV7T]: F:定义 lib(aura_rs) 加单 bin(aura) 的结构、依赖与版本号 | R:code:aura-rs/src/lib.rs | A:- | S:bin 名必须是 aura，产物叫 aura.exe；eframe 必须关掉默认特性只开 glow，0.37 默认的 wgpu/D3D12 会把私有内存抬到 400 MB；wasapi 只用于音乐律动的 loopback；改 version 必须同步 assets/app.rc 的 FILEVERSION 与 FileVersion
-README.md[SB8S]: F:开发者文档：模块图、协议速查表、软件与固件效果清单、音乐律动的信号链、自启与流所有权、配置键规则 | R:code:REPORT.md, code:aura-rs/src/audio.rs, code:aura-rs/src/ffi.rs | A:- | S:产物名必须是 aura.exe（scripts/*.ps1 写死），写成 aura-rs.exe 会在运行期抛错；新增配置键必须同时改 load、save 与 gui 的 persist；Run 键必须从 HKCU 读，读错酒库会静默跌回启动文件夹
+README.md[SB8S]: F:开发者文档：模块图、协议速查表、软件与固件效果清单、谁在推帧、音乐律动的信号链、自启与流所有权、配置键规则 | R:code:REPORT.md, code:aura-rs/src/audio.rs, code:aura-rs/src/cli.rs | A:- | S:产物名必须是 aura.exe（scripts/*.ps1 写死）；推帧不能挂在界面循环上，隐藏窗口不重绘会掉到 9 fps，且不能靠释放句柄交接，会闪白并有 1–5 秒空档；新增配置键必须同时改 load、save 与 gui 的 persist；Run 键必须从 HKCU 读
 build.rs[RV5T]: F:把 app.rc 编进 exe 资源段 | R:code:aura-rs/assets/app.rc | A:- | S:只在 windows 目标上编译资源，其他平台直接跳过
 
 ===/<repository>/aura-rs/assets/===

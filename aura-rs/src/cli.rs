@@ -685,11 +685,6 @@ fn run_daemon(fps: u64) -> Result<(), String> {
         // The GUI keeps the strip while it is drawing; this thread takes over the
         // moment the window stops being repainted. The device stays open either
         // way, so taking over costs one frame instead of a device open.
-        if !STREAM_ENABLED.load(Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_millis(4));
-            continue;
-        }
-
         let snap = crate::audio::current();
         // Measured, not assumed: a fixed 1/fps makes the envelope run fast or slow
         // whenever a frame is late.
@@ -709,6 +704,14 @@ fn run_daemon(fps: u64) -> Result<(), String> {
             ),
             None => anim.frame(start.elapsed().as_secs_f32(), leds),
         };
+        // Gate only the write. Skipping the whole iteration froze the animation
+        // phase and the envelope, so taking over jumped the strip and read as a
+        // refresh. Render continuously, write only while we own the strip.
+        if !STREAM_ENABLED.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(4));
+            continue;
+        }
+
         let result = ctl
             .as_ref()
             .expect("controller present")
