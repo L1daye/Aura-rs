@@ -582,7 +582,15 @@ fn run_daemon(fps: u64) -> Result<(), String> {
 
     loop {
         // Pick up configuration changes without a restart.
-        if reload_at.elapsed() >= Duration::from_secs(2) {
+        // The embedded thread is the only writer in a session, so a two-second
+        // poll meant every effect change took seconds to appear. Reading a small
+        // text file five times a second costs nothing.
+        let poll = if IS_EMBEDDED.load(Ordering::SeqCst) {
+            Duration::from_millis(200)
+        } else {
+            Duration::from_secs(2)
+        };
+        if reload_at.elapsed() >= poll {
             reload_at = Instant::now();
             let d = load_defaults();
             if let Some(z) = d.zone {
@@ -698,10 +706,14 @@ fn run_daemon(fps: u64) -> Result<(), String> {
             continue;
         }
 
-        // A boot daemon runs in session 0, which has no render endpoint of its
-        // own, so it cannot capture anything. Yield to the tray app in that case
-        // instead of painting black over a working strip.
-        if music_mode.is_some() && !crate::audio::current().live {
+        // A boot daemon runs in session 0, which has no render endpoint of its own,
+        // so it cannot capture anything. It yields rather than painting black over
+        // a working strip. The embedded thread runs in the user session and can
+        // capture, so yielding there just froze the strip until something played.
+        if !IS_EMBEDDED.load(Ordering::SeqCst)
+            && music_mode.is_some()
+            && !crate::audio::current().live
+        {
             std::thread::sleep(Duration::from_millis(200));
             continue;
         }
