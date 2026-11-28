@@ -2138,9 +2138,12 @@ impl App {
         ui.horizontal(|ui| {
             ui.label(RichText::new("aura-rs").size(17.0).color(TEXT));
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                let (dot, label) = match &self.link {
-                    Link::Direct { .. } => (accent(), tr("直连", "Live")),
-                    Link::ConfigOnly(_) => (MUTED, tr("仅设置", "Config")),
+                // The background thread owns the device, so the status reports
+                // what it found rather than what the window managed to open.
+                let (dot, label) = if crate::cli::has_device() {
+                    (accent(), tr("直连", "Live"))
+                } else {
+                    (MUTED, tr("未连接", "No device"))
                 };
                 ui.label(RichText::new(label).size(11.0).color(MUTED));
                 ui.add_space(2.0);
@@ -2275,6 +2278,31 @@ impl App {
                 ui.add_space(2.0);
                 if segmented_w(ui, "中文", lang() == 0, 46.0) && lang() != 0 {
                     LANG.store(0, std::sync::atomic::Ordering::Relaxed);
+                    self.persist();
+                }
+                ui.add_space(10.0);
+                // Frame rate lives beside the language switch: it is a whole-app
+                // setting, not part of the per-effect adjustments below.
+                let mut fps = self.fps;
+                egui::Frame::NONE
+                    .fill(card())
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(tr("帧率", "FPS")).size(11.0).color(MUTED));
+                            ui.add_space(6.0);
+                            if segmented_w(ui, "60", fps == 60, 40.0) {
+                                fps = 60;
+                            }
+                            ui.add_space(2.0);
+                            if segmented_w(ui, "120", fps == 120, 44.0) {
+                                fps = 120;
+                            }
+                        });
+                    });
+                if fps != self.fps {
+                    self.fps = fps;
                     self.persist();
                 }
             });
@@ -2688,28 +2716,6 @@ impl App {
             });
 
         ui.add_space(12.0);
-
-        // --- frame rate ------------------------------------------------------
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(tr("帧率", "Frame rate")).size(12.0).color(MUTED));
-            ui.add_space(10.0);
-            if segmented(ui, "60", self.fps == 60) {
-                self.fps = 60;
-                self.persist();
-            }
-            ui.add_space(2.0);
-            if segmented(ui, "120", self.fps == 120) {
-                self.fps = 120;
-                self.persist();
-            }
-            ui.add_space(10.0);
-            ui.label(
-                RichText::new(tr("实测上限约 130 fps", "measured ceiling ~130 fps"))
-                    .size(11.0)
-                    .color(MUTED),
-            );
-        });
-
         ui.add_space(16.0);
 
             });
